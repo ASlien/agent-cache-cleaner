@@ -2,5 +2,6 @@
 __pycache__/
 _build/
 *.spec
+*.exe
 _smoke*.py
 _logo_preview.png

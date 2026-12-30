@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-智能体缓存清理助手 (Agent Cache Cleaner)
-扫描并安全清理豆包工作 / WorkBuddy / WorkBuddy AI / 豆包 / 千问 / 其他智能体
-在 C 盘产生的缓存、日志与临时文件。
+智能体清理助手 (Agent Cleaner)
+扫描并安全清理豆包工作 / WorkBuddy / WorkBuddy AI / 豆包 / 千问 / 千问办公 /
+夸克 kbot / DeepSeek Harness / 其他智能体在 C 盘产生的缓存、日志与临时文件。
 
 安全设计：
 1. 默认只扫描、不改动任何文件；清理必须用户勾选并二次确认。
@@ -19,10 +19,12 @@ import datetime
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import urllib.request
 import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, font as tkfont
@@ -33,8 +35,10 @@ try:
 except Exception:
     HAS_PIL = False
 
-APP_TITLE = "智能体缓存清理助手"
-APP_VERSION = "2.5"
+APP_TITLE = "智能体清理助手"
+APP_VERSION = "2.6"
+UPDATE_API = "https://api.github.com/repos/ASlien/agent-cache-cleaner/releases/latest"
+UPDATE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_update.json")
 BATCH_SIZE = 10
 MAX_SCAN_DEPTH = 5
 MAX_ENTRIES_PER_SCAN = 4000
@@ -136,13 +140,51 @@ TARGETS = [
         "name": "千问",
         "short": "千问",
         "icon": ("问", "#0fa3a3"),
-        "processes": ["Qianwen.exe", "QwenWorkCN.exe", "QianwenShell.exe"],
+        "processes": ["Qianwen.exe", "QianwenShell.exe"],
         "roots": [
             ("%LOCALAPPDATA%\\Qianwen", 5),
             ("%LOCALAPPDATA%\\QianwenUpdater", 3),
             ("%APPDATA%\\QianwenShell", 3),
+        ],
+    },
+    {
+        "id": "deepseek_harness",
+        "name": "DeepSeek Harness",
+        "short": "DeepSeek",
+        "icon": ("深", "#4d6bfe"),
+        "processes": ["dsh-desktop.exe", "DshDesktop.exe", "deepseek-harness.exe", "dsh.exe"],
+        "roots": [
+            ("%APPDATA%\\@deepseek-ai", 5),
+            ("%LOCALAPPDATA%\\@deepseek-aidsh-desktop-updater", 3),
+            ("%USERPROFILE%\\.dsh", 4),
+        ],
+    },
+    {
+        "id": "qwen_office",
+        "name": "千问办公（QwenWorkCN）",
+        "short": "千问办公",
+        "icon": ("办", "#2563eb"),
+        "processes": ["QwenWorkCN.exe", "QwenOffice.exe", "qwoffice.exe"],
+        "roots": [
+            ("%USERPROFILE%\\.qwenworkcn\\app-data\\com.qwenwork.qwoffice", 4),
             ("%APPDATA%\\QwenWorkCN", 4),
+            ("%LOCALAPPDATA%\\qwen-work-cn-updater", 3),
             ("%USERPROFILE%\\.qwenworkcn", 5),
+        ],
+    },
+    {
+        "id": "quark_kbot",
+        "name": "夸克 kbot",
+        "short": "夸克kbot",
+        "icon": ("夸", "#f59e0b"),
+        "processes": ["Quark.exe", "QuarkUpdater.exe", "kbot.exe"],
+        "roots": [
+            ("%LOCALAPPDATA%\\Quark\\User Data", 5),
+            ("%LOCALAPPDATA%\\Quark\\aio_stat_libaem", 3),
+            ("%LOCALAPPDATA%\\QuarkUpdater", 3),
+            ("%APPDATA%\\Quark", 3),
+            ("%APPDATA%\\The Quark Authors", 2),
+            ("%APPDATA%\\quark-cloud-drive", 2),
         ],
     },
     {
@@ -159,7 +201,6 @@ TARGETS = [
             ("%USERPROFILE%\\.qoder-cn", 3),
             ("%USERPROFILE%\\.copilot", 3),
             ("%LOCALAPPDATA%\\CodeBuddyExtension", 3),
-            ("%USERPROFILE%\\.dsh", 2),
             ("%USERPROFILE%\\.xparse-cli", 2),
             ("%USERPROFILE%\\.lark-cli", 2),
             ("%USERPROFILE%\\.sheetagent", 2),
@@ -201,7 +242,20 @@ NEVER_DELETE_EXACT = [
     "%LOCALAPPDATA%\\Qianwen\\User Data",
     "%APPDATA%\\QwenWorkCN",
     "%USERPROFILE%\\.cache",
+    # 新目标根目录：禁止整体删除
+    "%APPDATA%\\@deepseek-ai",
+    "%USERPROFILE%\\.dsh",
+    "%LOCALAPPDATA%\\@deepseek-aidsh-desktop-updater",
+    "%USERPROFILE%\\.qwenworkcn\\app-data",
+    "%LOCALAPPDATA%\\qwen-work-cn-updater",
+    "%LOCALAPPDATA%\\Quark",
+    "%LOCALAPPDATA%\\Quark\\User Data",
+    "%LOCALAPPDATA%\\QuarkUpdater",
+    "%APPDATA%\\Quark",
+    "%APPDATA%\\The Quark Authors",
+    "%APPDATA%\\quark-cloud-drive",
     "%USERPROFILE%",
+
     "%USERPROFILE%\\Desktop",
     "%USERPROFILE%\\Documents",
     "%USERPROFILE%\\Downloads",
@@ -347,6 +401,17 @@ PROTECTED_NAMES = {
     "experience": ("智能体经验数据", "protected", "智能体长期经验数据，禁止清理"),
     ".skills": ("已安装技能", "protected", "智能体技能目录，禁止清理"),
     ".user_skills": ("用户技能", "protected", "用户自定义技能，禁止清理"),
+    # v2.6 DeepSeek Harness / 千问办公 / 夸克 kbot 核心容器
+    "@deepseek-ai": ("DeepSeek 应用容器", "protected", "DeepSeek Harness 应用数据容器，禁止整体清理；请勾选内部缓存"),
+    "dsh-desktop": ("DeepSeek 桌面配置", "protected", "DeepSeek Harness 桌面配置与运行时容器，禁止整体清理；请展开勾选内部缓存"),
+    "our-free-model": ("模型运行目录", "protected", "本地模型运行数据，禁止清理"),
+    "com.qwenwork.qwoffice": ("千问办公应用数据", "protected", "千问办公应用业务数据，禁止整体清理；请展开勾选内部缓存"),
+    "the quark authors": ("夸克程序容器", "protected", "夸克程序数据容器，禁止整体清理"),
+    "quark-cloud-drive": ("夸克网盘数据", "protected", "夸克网盘业务数据，禁止整体清理；可勾选内部日志"),
+    "quark": ("夸克应用容器", "protected", "夸克应用数据容器，禁止整体清理；请展开勾选内部缓存"),
+    "aio_stat_libaem": ("夸克统计容器", "protected", "夸克统计容器，禁止整体清理；可勾选内部日志目录"),
+    "partitions": ("隔离分区容器", "protected", "隔离分区可能含登录态与本地存储，禁止整体清理；请展开勾选内部具体缓存"),
+    "quarkupdater": ("夸克更新程序", "protected", "夸克更新程序多版本目录，禁止整体清理；可勾选内部 Update 下载缓存与 Crashpad"),
 }
 
 # 名称精确匹配 -> (类别, 影响等级, 说明)
@@ -395,6 +460,21 @@ CACHE_NAMES = {
     "playbook-covers": ("封面缩略图缓存", "safe", "封面图片缓存，会自动重新下载；不影响运行"),
     "xdg-cache": ("CLI 缓存", "safe", "命令行工具缓存，会自动重建；不影响运行"),
     "icons": ("图标资源缓存", "safe", "连接器图标资源缓存，会自动重新获取"),
+    # v2.6 DeepSeek Harness / 千问办公 / 夸克 kbot 缓存
+    "gpupersistentcache": ("GPU/着色器缓存", "safe", "DeepSeek Harness 持久化 GPU 缓存，程序会自动重建"),
+    "dns-cache": ("网络校验缓存", "safe", "DNS 解析缓存，会自动更新"),
+    "cache_subtitle": ("封面与字幕缓存", "safe", "夸克字幕缓存，会自动重新获取"),
+    "play_list_thumbnail": ("封面缩略图缓存", "safe", "播放列表缩略图缓存，会自动重新生成"),
+    "pdfblockcache": ("PDF 渲染缓存", "safe", "PDF 渲染块缓存，会自动重建"),
+    "pdf-cache": ("PDF 渲染缓存", "safe", "PDF 视图缓存，会自动重建"),
+    "cached_image_fetcher_images": ("图片缓存", "safe", "图片抓取缓存，会自动重建"),
+    "image_data_storage": ("图片缓存", "safe", "图片数据缓存，会自动重建"),
+    "image_cache": ("图片缓存", "safe", "图片资源缓存，会自动重建"),
+    "scriptcache": ("离线资源缓存", "safe", "Service Worker 脚本缓存，会自动重建"),
+    "cache_idx": ("缓存索引", "safe", "下载缓存索引，会自动重建"),
+    "extensions_crx_cache": ("浏览器/应用缓存", "safe", "扩展包缓存，会自动重建"),
+    "optimization_guide_hint_cache_store": ("浏览器/应用缓存", "safe", "优化提示缓存，会自动重建"),
+    "resource_cache": ("图片与资源缓存", "safe", "图片与静态资源缓存，会自动重建"),
 }
 
 LOG_NAMES = {
@@ -418,6 +498,15 @@ LOG_NAMES = {
     "tool-output": ("临时文件", "low", "命令行工具输出临时记录，不影响程序运行"),
     "unet": ("日志与诊断", "low", "本地事件与网络诊断记录（LevelDB 埋点），不影响程序运行"),
     "repair": ("修复与诊断缓存", "low", "修复工具缓存与诊断报告（含 cache/report），不影响程序运行"),
+    # v2.6 新增日志与临时
+    "aio_logger": ("日志与诊断", "low", "夸克统一日志目录，不影响程序运行"),
+    "aio_stat": ("日志与诊断", "low", "夸克统计埋点日志，不影响程序运行"),
+    "ulog": ("日志与诊断", "low", "夸克用户行为日志，不影响程序运行"),
+    "efsreports": ("日志与诊断", "low", "夸克错误报告缓存，不影响程序运行"),
+    "agent-trace": ("日志与诊断", "low", "千问办公智能体调用追踪日志，不影响程序运行"),
+    "crash-upload": ("崩溃转储", "low", "千问办公崩溃上传队列，不影响程序运行"),
+    "fatal-artifacts": ("崩溃转储", "low", "千问办公致命错误转储，不影响程序运行"),
+    "migration-telemetry": ("日志与诊断", "low", "迁移遥测日志，不影响程序运行"),
 }
 
 DB_SUFFIXES = (".db", ".db-shm", ".db-wal", ".sqlite", ".sqlite3", ".ldb")
@@ -446,6 +535,14 @@ UPDATE_NAMES = {
     "downloads": ("下载安装包缓存", "medium", "下载的工具/安装包缓存，需要时会自动重新下载，不影响程序运行"),
     "legacy": ("旧版市场缓存", "medium", "旧版连接器市场缓存，可能影响离线安装回退，不影响程序运行"),
     "service worker": ("离线资源缓存", "medium", "Service Worker 离线脚本缓存，会自动重新下载，不影响程序运行"),
+    # v2.6 新增更新包与可重新下载的资源
+    "pending": ("更新与安装缓存", "medium", "DeepSeek Harness 待安装更新包，不影响程序运行；清理后下次更新会重新下载"),
+    "updates": ("更新与安装缓存", "medium", "夸克更新包缓存，不影响程序运行；清理后可能需要重新下载"),
+    "office-cdn-candidates": ("更新与安装缓存", "medium", "千问办公 CDN 候选安装包缓存，不影响程序运行"),
+    "task-package-download": ("更新与安装缓存", "medium", "迁移任务包下载缓存，不影响程序运行，需要时会重新下载"),
+    "task-package-staging": ("更新与安装缓存", "medium", "迁移任务包暂存区，不影响程序运行"),
+    "remote_resource_cache": ("可重下资源缓存", "medium", "夸克下载的图像/嵌入模型等远程资源缓存，不影响核心功能；清理后按需重新下载"),
+    "quarkacceleratorupgrade": ("更新与安装缓存", "medium", "夸克加速组件升级缓存，不影响程序运行"),
 }
 
 SESSION_NAMES = {
@@ -454,7 +551,6 @@ SESSION_NAMES = {
     "extension rules": ("扩展缓存", "medium", "扩展规则编译缓存，会重建"),
     "extension scripts": ("扩展缓存", "medium", "扩展脚本缓存，会重建"),
     "extension state": ("扩展缓存", "medium", "扩展状态缓存，可能重置部分扩展临时状态"),
-    "partitions": ("临时会话状态", "medium", "隔离分区数据，可能含临时登录态，谨慎清理"),
     "downloadmetadata": ("临时会话状态", "medium", "下载记录元数据"),
     "shell-snapshots": ("临时会话状态", "medium", "命令行快照，影响历史回溯，不影响运行"),
     "file-history": ("临时会话状态", "medium", "文件访问历史，不影响运行"),
@@ -471,6 +567,8 @@ SESSION_NAMES = {
     "opencode-plugin-artifacts": ("插件产物缓存", "medium", "插件运行产生的对象产物缓存，不影响程序运行；清理后可能重新生成"),
     "attachment-staging": ("附件暂存产物", "medium", "附件上传/下载暂存目录，可能影响未完成的附件传输，不影响程序运行"),
     ".skills.installing": ("技能安装暂存", "medium", "技能安装中的临时暂存目录，不影响程序运行"),
+    # v2.6 DeepSeek Harness 会话缓存
+    "session_projcache": ("临时会话缓存", "medium", "DeepSeek Harness 会话项目缓存，不影响程序运行；清理后可能重新建立索引"),
 }
 
 # 名称中包含这些片段的目录/文件，默认保护（避免误伤 DOT 开头的个人目录等）
@@ -528,6 +626,46 @@ NO_DELETE_BUT_EXPAND = {
         "%APPDATA%\\QwenWorkCN\\agent-runtime",
         "%APPDATA%\\QwenWorkCN\\agent-runtime\\opencode-plugin-artifacts",
         "%APPDATA%\\QwenWorkCN\\agent-runtime\\opencode-plugin-artifacts\\v1",
+        # DeepSeek Harness：容器禁止整体删除，继续展开内部缓存与日志
+        "%APPDATA%\\@deepseek-ai\\dsh-desktop",
+        "%APPDATA%\\@deepseek-ai\\dsh-desktop\\Partitions",
+        "%APPDATA%\\@deepseek-ai\\dsh-desktop\\Shared Dictionary",
+        "%LOCALAPPDATA%\\@deepseek-aidsh-desktop-updater",
+        "%USERPROFILE%\\.dsh",
+        "%USERPROFILE%\\.dsh\\storages",
+        "%USERPROFILE%\\.dsh\\storages\\remote_config",
+        # 千问办公：容器禁止整体删除，继续展开内部缓存
+        "%USERPROFILE%\\.qwenworkcn\\app-data",
+        "%USERPROFILE%\\.qwenworkcn\\app-data\\com.qwenwork.qwoffice",
+        "%APPDATA%\\QwenWorkCN\\aap-runtime",
+        "%APPDATA%\\QwenWorkCN\\aap-runtime\\apps",
+        "%APPDATA%\\QwenWorkCN\\aap-runtime\\processes",
+        "%APPDATA%\\QwenWorkCN\\Partitions",
+        "%APPDATA%\\QwenWorkCN\\Partitions\\main",
+        "%APPDATA%\\QwenWorkCN\\Shared Dictionary",
+        "%APPDATA%\\QwenWorkCN\\diagnostics",
+        # 夸克 kbot：浏览器数据容器禁止整体删除，继续展开内部缓存
+        "%LOCALAPPDATA%\\Quark\\User Data",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Cache",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Code Cache",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default\\image_cache",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default\\Service Worker",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Default\\pdf-viewer",
+        "%LOCALAPPDATA%\\Quark\\User Data\\Crashpad",
+        "%LOCALAPPDATA%\\QuarkUpdater",
+        "%LOCALAPPDATA%\\QuarkUpdater\\QuarkUpdater",
+        "%APPDATA%\\Quark",
+        "%APPDATA%\\quark-cloud-drive",
+        "%APPDATA%\\The Quark Authors",
+    )
+}
+# 动态展开分区/应用容器的直接子目录（如 Partitions/<分区ID>）
+DYNAMIC_EXPAND_PARENTS = {
+    expand_path(p).casefold() for p in (
+        "%APPDATA%\\@deepseek-ai\\dsh-desktop\\Partitions",
+        "%APPDATA%\\QwenWorkCN\\aap-runtime\\apps",
+        "%APPDATA%\\QwenWorkCN\\aap-runtime\\processes",
     )
 }
 SESSION_CONTAINER_SET = {
@@ -541,8 +679,9 @@ def should_expand_dir(path):
     f = os.path.normcase(os.path.abspath(path)).casefold()
     if f in NO_DELETE_BUT_EXPAND:
         return True
-    # 动态允许 workspace/sessions/<会话ID> 一层
-    return os.path.normcase(os.path.dirname(path)).casefold() in SESSION_CONTAINER_SET
+    parent = os.path.normcase(os.path.dirname(path)).casefold()
+    # 动态允许 workspace/sessions/<会话ID> 与 Partitions/<分区ID> 一层
+    return parent in SESSION_CONTAINER_SET or parent in DYNAMIC_EXPAND_PARENTS
 TARGET_ROOT_SET = set()
 for _t in TARGETS:
     for _p, _ in _t["roots"]:
@@ -690,6 +829,94 @@ def format_size(n):
         n /= 1024.0
         if n < 1024 or unit == "GB":
             return f"{n:.2f} {unit}"
+
+
+# --------------------------------------------------------------------------- #
+# 在线检查更新与自更新
+# --------------------------------------------------------------------------- #
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    return tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)
+
+
+def load_skipped_tag():
+    try:
+        with open(UPDATE_SKIP_FILE, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("skip_tag", ""))
+    except Exception:
+        return ""
+
+
+def save_skipped_tag(tag):
+    try:
+        with open(UPDATE_SKIP_FILE, "w", encoding="utf-8") as f:
+            json.dump({"skip_tag": tag}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def fetch_latest_release(timeout=6):
+    """只读获取 GitHub 最新 Release 信息与 exe 附件地址。"""
+    req = urllib.request.Request(UPDATE_API, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"AgentCleaner/{APP_VERSION}",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    assets = [a for a in data.get("assets", [])
+              if str(a.get("name", "")).lower().endswith(".exe")]
+    asset = assets[0] if assets else {}
+    return {
+        "tag": str(data.get("tag_name") or ""),
+        "name": str(data.get("name") or ""),
+        "body": str(data.get("body") or ""),
+        "url": str(data.get("html_url") or
+                   "https://github.com/ASlien/agent-cache-cleaner/releases"),
+        "published": str(data.get("published_at") or "")[:10],
+        "asset_url": str(asset.get("browser_download_url") or ""),
+        "asset_name": str(asset.get("name") or ""),
+        "size": int(asset.get("size") or 0),
+    }
+
+
+def download_update(url, dest, progress_cb=None, timeout=90):
+    req = urllib.request.Request(url, headers={"User-Agent": f"AgentCleaner/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress_cb and total:
+                progress_cb(done, total)
+    return dest
+
+
+def launch_self_update(new_exe, target_exe, pid):
+    """写出 PowerShell 替换脚本：等待本进程退出 → 覆盖 exe → 重新启动。"""
+    script = os.path.join(os.path.dirname(new_exe), "apply_update.ps1")
+    ps = ("$waitPid = %d\r\n"
+          "$src = '%s'\r\n"
+          "$dst = '%s'\r\n"
+          "for ($i=0; $i -lt 60; $i++) {\r\n"
+          "  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\r\n"
+          "  Start-Sleep -Milliseconds 400\r\n"
+          "}\r\n"
+          "try {\r\n"
+          "  Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+          "  Start-Process -FilePath $dst\r\n"
+          "} finally {\r\n"
+          "  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+          "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
+          "}\r\n") % (pid, new_exe.replace("'", "''"), target_exe.replace("'", "''"))
+    with open(script, "w", encoding="utf-8-sig") as f:
+        f.write(ps)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 class Item:
@@ -935,11 +1162,14 @@ class App:
         self.scanning = False
         self.cleaning = False
         self.running_procs = {}
+        self._update_busy = False
+        self._skipped_tag = load_skipped_tag()
 
         self.apply_theme()
         self._build()
         self._poll()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(1800, lambda: self._check_update(False))
 
     # -------- 主题与通用组件 -------- #
     def _color(self, key):
@@ -1241,7 +1471,9 @@ class App:
         self.logo_canvas.bind("<Leave>", lambda e: self._logo_hover_set(False))
         self._tooltip_static(self.logo_canvas, "点击访问作者主页 · https://aslien.github.io")
         self._draw_logo()
-        self._btn(head, "规则与保护说明", self._show_rules).pack(side="right", padx=(0, 12))
+        self._btn(head, "检查更新", self._check_update_manual,
+                  bg="SURFACE2").pack(side="right", padx=(0, 8))
+        self._btn(head, "规则与保护说明", self._show_rules).pack(side="right", padx=(0, 10))
         self._btn(head, "导出扫描报告", self._export_report).pack(side="right", padx=(0, 8))
 
         sw = tk.Frame(head, bg=C["BG"], padx=4, pady=2)
@@ -2129,7 +2361,7 @@ class App:
             return
         p = filedialog.asksaveasfilename(
             title="导出扫描报告", defaultextension=".csv",
-            initialfile=f"智能体缓存扫描_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            initialfile=f"智能体清理扫描_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
             filetypes=[("CSV 文件", "*.csv")], parent=self.root)
         if not p:
             return
@@ -2184,6 +2416,45 @@ class App:
         txt.configure(state="disabled")
         self._btn(w, "关闭", w.destroy, bg="SURFACE2").pack(pady=(0, 12))
 
+    def _check_update_manual(self):
+        self._skipped_tag = ""  # 手动检查忽略此前的跳过记录
+        self._check_update(True)
+
+    def _check_update(self, manual=False):
+        """后台只读检查 GitHub 最新 Release，不阻塞界面。"""
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if manual:
+            self.status.configure(text="正在检查更新...")
+
+        def worker():
+            try:
+                info = fetch_latest_release()
+                self.q.put(("update_found", info, manual))
+            except Exception as exc:
+                self.q.put(("update_error", str(exc), manual))
+            finally:
+                self._update_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_found(self, info, manual):
+        tag = info.get("tag", "")
+        newer = bool(tag) and parse_version(tag) > parse_version(APP_VERSION)
+        if newer and (manual or tag != self._skipped_tag):
+            UpdateDialog(self, info)
+        elif manual:
+            messagebox.showinfo("检查更新",
+                                f"当前已是最新版本 v{APP_VERSION}，无需更新。",
+                                parent=self.root)
+
+    def _on_update_error(self, err, manual):
+        if manual:
+            messagebox.showwarning("检查更新失败",
+                                   f"未能连接到更新服务器：{err}\n可稍后重试或直接访问作者主页。",
+                                   parent=self.root)
+
     def _poll(self):
         try:
             while True:
@@ -2200,6 +2471,10 @@ class App:
                     self.status.configure(text=msg[1])
                 elif tag == "backup_done":
                     self._on_backup_done(msg[1], msg[2], msg[3], msg[4], msg[5])
+                elif tag == "update_found":
+                    self._on_update_found(msg[1], msg[2])
+                elif tag == "update_error":
+                    self._on_update_error(msg[1], msg[2])
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -2635,6 +2910,152 @@ class BackupDetailWindow:
     def _restore_all(self):
         self.w.destroy()
         self.app._restore_backup(self.session, self.records)
+
+
+class UpdateDialog:
+    """发现新版本提示框：显示版本号与更新内容，可自动更新 / 跳转下载 / 跳过。"""
+
+    def __init__(self, app, info):
+        self.app = app
+        self.info = info
+        self.busy = False
+        C = app.C
+
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title("发现新版本")
+        w.geometry("700x540")
+        w.minsize(560, 420)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+        w.protocol("WM_DELETE_WINDOW", self.skip)
+
+        outer = tk.Frame(w, bg=C["BG"], padx=16, pady=14)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
+
+        hdr = tk.Frame(outer, bg=C["BG"])
+        app._reg(hdr, bg="BG")
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        tk.Label(hdr, text=f"发现新版本 {info['tag']}", bg=C["BG"], fg=C["ACCENT"],
+                 anchor="w", font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
+        pub = f" · 发布于 {info['published']}" if info.get("published") else ""
+        self.meta = tk.Label(hdr, text=f"当前版本 v{APP_VERSION}{pub}",
+                             bg=C["BG"], fg=C["MUTED"], anchor="w",
+                             font=("Microsoft YaHei UI", 9))
+        app._reg(self.meta, bg="BG", fg="MUTED")
+        self.meta.pack(side="right")
+
+        title = info.get("name") or ""
+        if title:
+            lb = tk.Label(outer, text=title, bg=C["BG"], fg=C["FG"], anchor="w",
+                          font=("Microsoft YaHei UI", 11, "bold"))
+            app._reg(lb, bg="BG", fg="FG")
+            lb.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+        box = tk.Frame(outer, bg=C["SURFACE"], padx=8, pady=8)
+        app._reg(box, bg="SURFACE")
+        box.grid(row=2, column=0, sticky="nsew")
+        box.pack_propagate(False)
+        sf = tk.Frame(box, bg=C["SURFACE"])
+        app._reg(sf, bg="SURFACE")
+        sf.pack(fill="both", expand=True)
+        sf.pack_propagate(False)
+        txt = tk.Text(sf, bg=C["SURFACE2"], fg=C["FG"], relief="flat", wrap="word",
+                      font=("Microsoft YaHei UI", 10), padx=10, pady=8,
+                      highlightthickness=0)
+        app._reg(txt, bg="SURFACE2", fg="FG")
+        attach_scrollbars(txt, sf, horizontal=True)
+        txt.insert("1.0", info.get("body") or "（本次更新暂无说明）")
+        txt.configure(state="disabled")
+
+        self.status = tk.Label(outer, text="", bg=C["BG"], fg=C["MUTED"], anchor="w",
+                               font=("Microsoft YaHei UI", 9))
+        app._reg(self.status, bg="BG", fg="MUTED")
+        self.status.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+
+        bot = tk.Frame(outer, bg=C["BG"])
+        app._reg(bot, bg="BG")
+        bot.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        self.btn_update = app._btn(bot, "直接更新", self.direct_update,
+                                   bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True)
+        self.btn_page = app._btn(bot, "跳转下载页面", self.open_page)
+        self.btn_skip = app._btn(bot, "跳过不更新", self.skip)
+        self.btn_update.pack(side="right")
+        self.btn_page.pack(side="right", padx=(0, 8))
+        self.btn_skip.pack(side="left")
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for b in (self.btn_update, self.btn_page, self.btn_skip):
+            b.configure(state=state)
+
+    def direct_update(self):
+        if self.busy:
+            return
+        if not self.info.get("asset_url"):
+            self.open_page()
+            return
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo("直接更新",
+                                "当前以源码方式运行，自动更新仅适用于 exe 版本。\n"
+                                "已为你打开下载页面，下载新 exe 后替换即可。",
+                                parent=self.w)
+            self.open_page()
+            return
+        self._set_busy(True)
+        self.status.configure(text="正在下载新版本，请稍候...")
+
+        def worker():
+            tmp = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")),
+                               "agent_cleaner_update_" + self.info["tag"].lstrip("vV"))
+            os.makedirs(tmp, exist_ok=True)
+            dest = os.path.join(tmp, self.info["asset_name"] or "update.exe")
+
+            def on_progress(done, total):
+                pct = int(done / total * 100)
+                self.w.after(0, lambda: self.status.configure(
+                    text=f"正在下载新版本 {self.info['tag']}：{pct}%  "
+                         f"({format_size(done)} / {format_size(total)})"))
+
+            try:
+                download_update(self.info["asset_url"], dest, on_progress)
+                self.w.after(0, lambda: self._finish_update(dest))
+            except Exception as exc:
+                self.w.after(0, lambda: self._update_failed(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_failed(self, exc):
+        self._set_busy(False)
+        self.status.configure(text="下载失败")
+        messagebox.showerror("更新失败",
+                             f"下载新版本失败：{exc}\n可点击「跳转下载页面」手动下载。",
+                             parent=self.w)
+
+    def _finish_update(self, dest):
+        try:
+            launch_self_update(dest, sys.executable, os.getpid())
+        except Exception as exc:
+            self._update_failed(exc)
+            return
+        self.status.configure(text="下载完成，正在退出并自动替换更新...")
+        self.w.destroy()
+        self.app.root.destroy()
+
+    def open_page(self):
+        webbrowser.open(self.info["url"])
+        self.w.destroy()
+
+    def skip(self):
+        save_skipped_tag(self.info.get("tag", ""))
+        self.app._skipped_tag = self.info.get("tag", "")
+        self.w.destroy()
 
 
 def main():
