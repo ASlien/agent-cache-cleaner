@@ -1,0 +1,6 @@
+.workbuddy-ai/
+__pycache__/
+_build/
+*.spec
+_smoke*.py
+_logo_preview.png

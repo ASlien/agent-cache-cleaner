@@ -1,0 +1,2650 @@
+# -*- coding: utf-8 -*-
+"""
+智能体缓存清理助手 (Agent Cache Cleaner)
+扫描并安全清理豆包工作 / WorkBuddy / WorkBuddy AI / 豆包 / 千问 / 其他智能体
+在 C 盘产生的缓存、日志与临时文件。
+
+安全设计：
+1. 默认只扫描、不改动任何文件；清理必须用户勾选并二次确认。
+2. 白名单式识别：只有明确判定为缓存/日志/临时/更新包的条目才允许清理，
+   其余（凭据、配置、数据库、运行时、聊天记录、未知项）一律受保护、禁止勾选。
+3. 清理前强制备份（可选关闭但需二次确认），并送入 Windows 回收站（可还原），
+   每批最多 10 项，逐批校验，遇错立即停止。
+"""
+
+import ctypes
+from ctypes import wintypes
+import csv
+import datetime
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import webbrowser
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, font as tkfont
+try:
+    from PIL import Image as PILImage, ImageDraw as PILImageDraw, ImageFont as PILImageFont
+    from PIL import ImageTk as PILImageTk
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+APP_TITLE = "智能体缓存清理助手"
+APP_VERSION = "2.5"
+BATCH_SIZE = 10
+MAX_SCAN_DEPTH = 5
+MAX_ENTRIES_PER_SCAN = 4000
+
+# --------------------------------------------------------------------------- #
+# 日间 / 夜间皮肤配色
+# --------------------------------------------------------------------------- #
+THEMES = {
+    "dark": {
+        "BG": "#121722", "SURFACE": "#1b2232", "SURFACE2": "#222b3d",
+        "BORDER": "#2f3b52", "FG": "#e6edf7", "MUTED": "#9aa8bf",
+        "ACCENT": "#4da3ff", "GREEN": "#3ddc97", "CYAN": "#56c8e8",
+        "ORANGE": "#ffb454", "RED": "#ff6b7a", "WHITE": "#ffffff",
+        "ACTIVE_BG": "#263750", "HOVER": "#2a364c", "SEL_BG": "#1d3552",
+        "WARN_BG": "#3a2a1e", "WARN_FG": "#ffb454", "SWITCH_OFF": "#3a465c",
+        "BTN_ACTIVE_FG": "#081422",
+    },
+    "light": {
+        "BG": "#f2f5fa", "SURFACE": "#ffffff", "SURFACE2": "#e8eef7",
+        "BORDER": "#d0daea", "FG": "#1a2436", "MUTED": "#5d6c85",
+        "ACCENT": "#2563eb", "GREEN": "#0f9d58", "CYAN": "#0b88a8",
+        "ORANGE": "#c2650a", "RED": "#dc2626", "WHITE": "#ffffff",
+        "ACTIVE_BG": "#dbeafe", "HOVER": "#e6eefc", "SEL_BG": "#d8e9ff",
+        "WARN_BG": "#fff3e0", "WARN_FG": "#b45309", "SWITCH_OFF": "#b8c4d6",
+        "BTN_ACTIVE_FG": "#ffffff",
+    },
+}
+
+IMPACT_META = {
+    "safe": ("安全", "GREEN", "纯缓存，程序启动时自动重建，不影响运行"),
+    "low": ("低", "CYAN", "日志/崩溃/临时文件，不影响运行，仅丢失排障线索"),
+    "medium": ("中", "ORANGE", "更新包或临时会话，不影响核心功能，可能触发重新下载或丢失临时状态"),
+    "protected": ("受保护", "RED", "凭据、配置、数据库、运行时或聊天数据，禁止清理"),
+}
+
+PRESETS = {
+    "all": {"safe", "low", "medium"},
+    "safe": {"safe"},
+    "safe_low": {"safe", "low"},
+    "medium": {"medium"},
+    "none": set(),
+}
+
+# --------------------------------------------------------------------------- #
+# 扫描目标定义（均基于 %USERPROFILE% / %LOCALAPPDATA% / %APPDATA% 展开）
+# --------------------------------------------------------------------------- #
+TARGETS = [
+    {
+        "id": "doubao_work",
+        "name": "豆包工作",
+        "short": "豆包工作",
+        "icon": ("豆", "#3b82f6"),
+        "processes": ["DoubaoWork.exe", "DoubaoWork"],
+        "roots": [
+            ("%LOCALAPPDATA%\\DoubaoWork", 5),
+            ("%APPDATA%\\DoubaoWork", 3),
+        ],
+    },
+    {
+        "id": "workbuddy",
+        "name": "WorkBuddy",
+        "short": "WorkBuddy",
+        "icon": ("W", "#2e9e78"),
+        "processes": ["WorkBuddy.exe"],
+        "roots": [
+            ("%USERPROFILE%\\.workbuddy", 4),
+            ("%APPDATA%\\WorkBuddy", 3),
+            ("%LOCALAPPDATA%\\@genieworkbuddy-desktop-updater", 3),
+        ],
+    },
+    {
+        "id": "workbuddy_ai",
+        "name": "WorkBuddy AI",
+        "short": "WorkBuddy AI",
+        "icon": ("AI", "#8b5cf6"),
+        "processes": ["WorkBuddy AI.exe", "WorkBuddy.exe"],
+        "roots": [
+            ("%USERPROFILE%\\.workbuddy-ai", 4),
+            ("%APPDATA%\\WorkBuddy AI", 3),
+            ("%USERPROFILE%\\.workbuddy-computer-use", 3),
+            ("%USERPROFILE%\\.workbuddy-key-fallback", 2),
+        ],
+    },
+    {
+        "id": "doubao",
+        "name": "豆包",
+        "short": "豆包",
+        "icon": ("豆", "#f97316"),
+        "processes": ["Doubao.exe"],
+        "roots": [
+            ("%LOCALAPPDATA%\\Doubao", 5),
+            ("%APPDATA%\\Doubao", 3),
+            ("%LOCALAPPDATA%\\DoubaoIme", 3),
+            ("%LOCALAPPDATA%\\DoubaoLinkRouter", 3),
+        ],
+    },
+    {
+        "id": "qianwen",
+        "name": "千问",
+        "short": "千问",
+        "icon": ("问", "#0fa3a3"),
+        "processes": ["Qianwen.exe", "QwenWorkCN.exe", "QianwenShell.exe"],
+        "roots": [
+            ("%LOCALAPPDATA%\\Qianwen", 5),
+            ("%LOCALAPPDATA%\\QianwenUpdater", 3),
+            ("%APPDATA%\\QianwenShell", 3),
+            ("%APPDATA%\\QwenWorkCN", 4),
+            ("%USERPROFILE%\\.qwenworkcn", 5),
+        ],
+    },
+    {
+        "id": "agents",
+        "name": "其他智能体（通用目录）",
+        "short": "其他智能体",
+        "icon": ("✦", "#637da6"),
+        "processes": [],
+        "roots": [
+            ("%USERPROFILE%\\.cache", 2),
+            ("%USERPROFILE%\\.codebuddy", 3),
+            ("%USERPROFILE%\\.agents", 3),
+            ("%USERPROFILE%\\.quark-agent", 3),
+            ("%USERPROFILE%\\.qoder-cn", 3),
+            ("%USERPROFILE%\\.copilot", 3),
+            ("%LOCALAPPDATA%\\CodeBuddyExtension", 3),
+            ("%USERPROFILE%\\.dsh", 2),
+            ("%USERPROFILE%\\.xparse-cli", 2),
+            ("%USERPROFILE%\\.lark-cli", 2),
+            ("%USERPROFILE%\\.sheetagent", 2),
+            ("%USERPROFILE%\\.our-free-model", 2),
+        ],
+    },
+    {
+        "id": "artifacts",
+        "name": "智能体产物目录",
+        "short": "智能体产物",
+        "icon": ("产", "#e11d48"),
+        "processes": [],
+        "roots": [
+            ("%USERPROFILE%\\.workbuddy-ai\\workspace", 4),
+            ("%USERPROFILE%\\.workbuddy\\workspace", 4),
+            ("%USERPROFILE%\\.workbuddy-ai\\artifact-index", 2),
+            ("%USERPROFILE%\\.workbuddy\\artifact-index", 2),
+            ("%USERPROFILE%\\.workbuddy-ai\\app\\attachment-staging", 2),
+            ("%USERPROFILE%\\.workbuddy\\app\\attachment-staging", 2),
+            ("%USERPROFILE%\\.qwenworkcn\\workspace", 3),
+            ("%USERPROFILE%\\.qwenworkcn\\shell-outputs", 2),
+            ("%APPDATA%\\QwenWorkCN\\agent-runtime", 3),
+            ("%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default\\.doubaowork\\agent_mode\\workspace", 3),
+            ("%LOCALAPPDATA%\\Doubao\\User Data\\Default\\.doubao\\agent_mode\\workspace", 3),
+        ],
+    },
+]
+
+# 绝对不可删除的根路径（展开后精确匹配）
+NEVER_DELETE_EXACT = [
+    "%USERPROFILE%\\.workbuddy-ai",
+    "%USERPROFILE%\\.workbuddy",
+    "%USERPROFILE%\\.qwenworkcn",
+    "%LOCALAPPDATA%\\DoubaoWork",
+    "%LOCALAPPDATA%\\DoubaoWork\\User Data",
+    "%LOCALAPPDATA%\\Doubao",
+    "%LOCALAPPDATA%\\Doubao\\User Data",
+    "%LOCALAPPDATA%\\Qianwen",
+    "%LOCALAPPDATA%\\Qianwen\\User Data",
+    "%APPDATA%\\QwenWorkCN",
+    "%USERPROFILE%\\.cache",
+    "%USERPROFILE%",
+    "%USERPROFILE%\\Desktop",
+    "%USERPROFILE%\\Documents",
+    "%USERPROFILE%\\Downloads",
+    "C:\\",
+]
+
+# 名称精确匹配 -> (类别, 影响等级, 说明)
+PROTECTED_NAMES = {
+    # 凭据 / 登录态
+    "login data": ("凭据与登录态", "protected", "保存账号登录凭据，删除会导致登出"),
+    "login data for account": ("凭据与登录态", "protected", "保存账号登录凭据，删除会导致登出"),
+    "cookies": ("凭据与登录态", "protected", "登录会话 Cookie，删除会导致重新登录"),
+    "extension cookies": ("凭据与登录态", "protected", "扩展登录态 Cookie"),
+    "auth": ("凭据与登录态", "protected", "身份认证数据"),
+    "auth-v2.dat": ("凭据与登录态", "protected", "身份认证数据"),
+    "auth.dat": ("凭据与登录态", "protected", "身份认证数据"),
+    "keyblob": ("凭据与登录态", "protected", "本地密钥容器，删除会导致凭据失效"),
+    "security": ("凭据与登录态", "protected", "安全与加密配置"),
+    "engine-maas-key.dat": ("凭据与登录态", "protected", "模型服务密钥文件"),
+    "clientcertificates": ("凭据与登录态", "protected", "客户端证书"),
+    "local state": ("配置与设置", "protected", "应用全局配置与加密密钥，删除会破坏启动与登录态"),
+    "preferences": ("配置与设置", "protected", "浏览器/应用配置"),
+    "secure preferences": ("配置与设置", "protected", "受保护配置项"),
+    "settings.json": ("配置与设置", "protected", "核心配置文件"),
+    "gpu-config.json": ("配置与设置", "protected", "GPU 运行配置"),
+    "gray-config": ("配置与设置", "protected", "灰度与版本配置"),
+    "versions.json": ("配置与设置", "protected", "版本信息"),
+    "last-launch.json": ("配置与设置", "protected", "启动状态"),
+    "startup-seed-version.json": ("配置与设置", "protected", "启动版本种子"),
+    "device-id": ("设备标识", "protected", "设备身份标识，删除可能导致授权异常"),
+    "device-id.machine": ("设备标识", "protected", "设备身份标识"),
+    "installation_id": ("设备标识", "protected", "安装标识"),
+    "machine-id": ("设备标识", "protected", "设备标识"),
+    "login-device-nonce": ("设备标识", "protected", "登录设备校验信息"),
+    "epoch-marker-12780.json": ("设备标识", "protected", "启动校验标记"),
+    # 数据库 / 历史
+    "workbuddy.db": ("本地数据库", "protected", "核心业务数据库，包含任务与历史记录"),
+    "workbuddy.db-wal": ("本地数据库", "protected", "数据库预写日志，属于数据库本体"),
+    "workbuddy.db-shm": ("本地数据库", "protected", "数据库共享内存索引，属于数据库本体"),
+    "edge-sync-mapping-v4.db": ("本地数据库", "protected", "同步映射数据库"),
+    "edge-sync-mapping-v4.db-shm": ("本地数据库", "protected", "同步映射数据库附属文件"),
+    "edge-sync-mapping-v4.db-wal": ("本地数据库", "protected", "同步映射数据库附属文件"),
+    "host-agent-responses.db": ("本地数据库", "protected", "智能体响应记录数据库"),
+    "history": ("历史与书签", "protected", "浏览与访问历史"),
+    "history-journal": ("历史与书签", "protected", "历史数据库日志"),
+    "bookmarks": ("历史与书签", "protected", "收藏夹"),
+    "bookmarks.bak": ("历史与书签", "protected", "收藏夹备份"),
+    "legacybookmarks": ("历史与书签", "protected", "旧版收藏夹"),
+    "favicons": ("历史与书签", "protected", "站点图标数据库"),
+    "favicons-journal": ("历史与书签", "protected", "站点图标数据库日志"),
+    "account web data": ("历史与书签", "protected", "账户网页数据"),
+    "account web data-journal": ("历史与书签", "protected", "账户网页数据日志"),
+    "affiliation database": ("历史与书签", "protected", "站点关联数据"),
+    "affiliation database-journal": ("历史与书签", "protected", "站点关联数据日志"),
+    "cms_store": ("历史与书签", "protected", "应用内容存储"),
+    "cms_data": ("历史与书签", "protected", "应用内容数据"),
+    "local storage": ("聊天与会话数据", "protected", "本地持久化业务数据，可能含登录态与聊天记录"),
+    "indexeddb": ("聊天与会话数据", "protected", "结构化业务数据，可能含聊天记录与设置"),
+    "webstorage": ("聊天与会话数据", "protected", "网页业务存储"),
+    "sharedstorage": ("聊天与会话数据", "protected", "共享业务存储"),
+    "network": ("凭据与登录态", "protected", "网络目录内含 Cookie 与凭据，整体保护"),
+    "doubaostorage": ("聊天与会话数据", "protected", "豆包业务数据"),
+    "chats": ("聊天与会话数据", "protected", "聊天记录目录"),
+    "sessions": ("聊天与会话数据", "protected", "会话记录目录"),
+    "projects": ("聊天与项目数据", "protected", "用户项目与工作区数据"),
+    "workspace": ("聊天与项目数据", "protected", "用户工作区数据"),
+    "memory": ("聊天与项目数据", "protected", "长期记忆与项目笔记"),
+    "skills": ("聊天与项目数据", "protected", "已安装技能"),
+    "plugins": ("聊天与项目数据", "protected", "已安装插件"),
+    "connectors": ("聊天与项目数据", "protected", "连接器配置"),
+    "extensions": ("聊天与项目数据", "protected", "已安装扩展"),
+    "identity-data": ("聊天与项目数据", "protected", "身份数据"),
+    "identity-isolation.flag": ("聊天与项目数据", "protected", "身份隔离标记"),
+    "user data": ("配置与数据容器", "protected", "应用数据容器，禁止整体清理；请展开勾选内部具体缓存项"),
+    "default": ("配置与数据容器", "protected", "默认用户配置容器，禁止整体清理；请展开勾选内部具体缓存项"),
+    "app-data": ("聊天与项目数据", "protected", "应用业务数据"),
+    "data": ("聊天与项目数据", "protected", "应用业务数据"),
+    "v2": ("聊天与项目数据", "protected", "业务数据目录"),
+    "qcr": ("聊天与项目数据", "protected", "业务数据目录"),
+    "qcr-host": ("聊天与项目数据", "protected", "业务数据目录"),
+    "qwapps-state": ("聊天与项目数据", "protected", "应用状态数据"),
+    "qwapps-installation": ("聊天与项目数据", "protected", "应用安装状态"),
+    "user-display": ("配置与设置", "protected", "用户显示配置"),
+    "assistant-display": ("配置与设置", "protected", "助手显示配置"),
+    "in-app-browser-tabs.json": ("聊天与会话数据", "protected", "内置浏览器标签页状态"),
+    "session-drafts.json": ("聊天与会话数据", "protected", "会话草稿"),
+    # 运行时依赖
+    "binaries": ("运行时依赖", "protected", "内置 Python/运行时二进制，删除会导致程序无法启动"),
+    "native-runtimes": ("运行时依赖", "protected", "原生运行时依赖"),
+    "runtime": ("运行时依赖", "protected", "运行时依赖"),
+    "aap-runtime": ("运行时依赖", "protected", "应用运行时"),
+    "sandbox-runtime": ("运行时依赖", "protected", "沙箱运行时"),
+    "sandbox_runtime": ("运行时依赖", "protected", "沙箱运行时与基础环境，删除会影响程序功能"),
+    "local-inference": ("运行时依赖", "protected", "本地推理组件与模型"),
+    "engine-maas-key": ("运行时依赖", "protected", "推理引擎数据"),
+    "application": ("程序安装文件", "protected", "应用主程序目录"),
+    "bulitinextensions": ("程序安装文件", "protected", "内置扩展，随程序安装"),
+    "ondeviceheadsuggestmodel": ("程序安装文件", "protected", "内置本地模型"),
+    "widevinecd m": ("程序安装文件", "protected", "内置组件"),
+    "widevinecdm": ("程序安装文件", "protected", "内置组件"),
+    "meipreload": ("程序安装文件", "protected", "内置预加载组件"),
+    # 深度分析后确认需保护的运行时与业务数据
+    "sandbox_envs_dir": ("沙箱运行环境", "protected", "沙箱隔离环境与用户主目录，禁止整体清理；可勾选内部 .cache / .env_caches / .tmp"),
+    "connector_runtime": ("运行时依赖", "protected", "连接器可执行程序与依赖包，禁止整体清理；可勾选内部 .staging 暂存目录"),
+    "saman_shell_db_storage": ("本地数据库", "protected", "应用持久化数据库，禁止清理"),
+    "saman_shell_persistent_storage_v1": ("业务数据存储", "protected", "应用持久化业务存储，禁止清理"),
+    "local extension settings": ("扩展数据", "protected", "扩展持久化设置与状态"),
+    "common.db": ("本地数据库", "protected", "通用业务数据库"),
+    "common.db-shm": ("本地数据库", "protected", "通用业务数据库附属文件"),
+    "common.db-wal": ("本地数据库", "protected", "通用业务数据库预写日志"),
+    "cookie_store.db": ("凭据与登录态", "protected", "Cookie 存储数据库"),
+    "cookie_store.db-shm": ("凭据与登录态", "protected", "Cookie 存储数据库附属文件"),
+    "cookie_store.db-wal": ("凭据与登录态", "protected", "Cookie 存储数据库预写日志"),
+    "im.db": ("本地数据库", "protected", "消息数据库"),
+    "im.db-shm": ("本地数据库", "protected", "消息数据库附属文件"),
+    "im.db-wal": ("本地数据库", "protected", "消息数据库预写日志"),
+    "qwenwork.db": ("本地数据库", "protected", "千问任务与会话数据库"),
+    "qwenwork.db-shm": ("本地数据库", "protected", "千问数据库附属文件"),
+    "qwenwork.db-wal": ("本地数据库", "protected", "千问数据库预写日志"),
+    "app": ("程序安装目录", "protected", "应用主程序目录，禁止整体清理；请勾选内部缓存"),
+    "session": ("会话配置容器", "protected", "内置浏览器会话配置容器，含 Local State/Preferences，禁止整体清理"),
+    "qxc": ("运行时容器", "protected", "千问运行时容器，禁止整体清理；可勾选内部下载缓存"),
+    "qwapps": ("应用安装目录", "protected", "已安装应用包与清单，禁止整体清理"),
+    "bin": ("运行时依赖", "protected", "内置命令行与运行时二进制，禁止清理"),
+    "ext": ("运行时依赖", "protected", "扩展二进制依赖，禁止清理"),
+    "node_modules": ("运行时依赖", "protected", "Node.js 依赖包，删除会导致连接器无法运行"),
+    "venv": ("运行时依赖", "protected", "Python 虚拟环境，删除会导致相关功能无法运行"),
+    "ima-file-viewer": ("内置组件", "protected", "文件预览组件与版本化程序，禁止清理"),
+    "appearance-resources": ("主题资源", "protected", "当前主题皮肤资源，删除可能导致界面样式丢失"),
+    "remote": ("内置组件", "protected", "远程控制组件程序文件"),
+    "remote-package": ("内置组件", "protected", "远程控制组件程序包"),
+    "external-packages": ("内置组件", "protected", "外部命令行工具程序包"),
+    "blobs": ("业务数据存储", "protected", "内容寻址业务数据块，用途未知，默认保护"),
+    "pars_data": ("业务数据存储", "protected", "文档解析结果数据，非缓存，默认保护"),
+    "sdk_storage": ("业务数据库", "protected", "含登录 Cookie 与消息数据库，禁止清理"),
+    # 智能体产物目录中的核心数据与索引
+    ".modify_backup_meta": ("产物快照元数据", "protected", "文件修改快照索引，禁止单独清理以免破坏回滚索引"),
+    "gc_config.json": ("产物索引配置", "protected", "产物清理策略配置"),
+    "artifact_receipts": ("产物记录", "protected", "产物交付凭据与记录，禁止清理"),
+    "native-product-artifacts-builtin": ("内置产物资源", "protected", "内置产物资源，随程序生成"),
+    ".sessions": ("会话记录", "protected", "智能体会话记录，禁止清理"),
+    "conversation": ("对话记录", "protected", "智能体对话历史，禁止清理"),
+    "experience": ("智能体经验数据", "protected", "智能体长期经验数据，禁止清理"),
+    ".skills": ("已安装技能", "protected", "智能体技能目录，禁止清理"),
+    ".user_skills": ("用户技能", "protected", "用户自定义技能，禁止清理"),
+}
+
+# 名称精确匹配 -> (类别, 影响等级, 说明)
+CACHE_NAMES = {
+    "cache": ("浏览器/应用缓存", "safe", "网页与接口缓存，程序会自动重建"),
+    "cache_data": ("浏览器/应用缓存", "safe", "Chromium 磁盘缓存，程序会自动重建"),
+    "cache_storage": ("浏览器/应用缓存", "safe", "浏览器存储缓存，程序会自动重建"),
+    "code cache": ("浏览器/应用缓存", "safe", "JS/Wasm 编译缓存，程序会自动重建"),
+    "gpucache": ("GPU/着色器缓存", "safe", "GPU 指令缓存，程序会自动重建"),
+    "grshadercache": ("GPU/着色器缓存", "safe", "图形着色器缓存，程序会自动重建"),
+    "graphitedawncache": ("GPU/着色器缓存", "safe", "Dawn 图形缓存，程序会自动重建"),
+    "dawngraphitecache": ("GPU/着色器缓存", "safe", "Dawn 图形缓存，程序会自动重建"),
+    "dawnwebgpucache": ("GPU/着色器缓存", "safe", "WebGPU 着色器缓存，程序会自动重建"),
+    "shadercache": ("GPU/着色器缓存", "safe", "着色器缓存，程序会自动重建"),
+    "d3dscache": ("GPU/着色器缓存", "safe", "Direct3D 着色器缓存，程序会自动重建"),
+    "shared dictionary": ("浏览器/应用缓存", "safe", "压缩字典缓存，程序会自动重建"),
+    "component_crx_cache": ("浏览器/应用缓存", "safe", "内置组件缓存，程序会自动重建"),
+    "autofillaimodalcache": ("浏览器/应用缓存", "safe", "本地模型辅助缓存，程序会自动重建"),
+    "editor-sdk-static-cache": ("编辑器缓存", "safe", "编辑器静态资源缓存，程序会自动重建"),
+    "optimizationhints": ("浏览器/应用缓存", "safe", "预加载优化提示缓存"),
+    "origintrials": ("浏览器/应用缓存", "safe", "Origin Trials 元数据缓存"),
+    "persistentorigintrials": ("浏览器/应用缓存", "safe", "Origin Trials 元数据缓存"),
+    "certificaterevocation": ("网络校验缓存", "safe", "证书吊销列表缓存，会自动更新"),
+    "pkimetadata": ("网络校验缓存", "safe", "PKI 元数据缓存，会自动更新"),
+    "crowd deny": ("网络校验缓存", "safe", "安全名单数据缓存"),
+    "safe browsing": ("网络校验缓存", "safe", "安全浏览数据缓存"),
+    "subresource filter": ("网络校验缓存", "safe", "资源过滤规则缓存"),
+    "safetytips": ("网络校验缓存", "safe", "安全提示缓存"),
+    "trusttokenkeycommitments": ("网络校验缓存", "safe", "信任令牌元数据缓存"),
+    "filetypepolicies": ("网络校验缓存", "safe", "文件类型策略缓存"),
+    "amountextractionheuristicregexes": ("网络校验缓存", "safe", "内置规则缓存"),
+    "captchaproviders": ("网络校验缓存", "safe", "验证码提供方元数据缓存"),
+    "firstpartysets preloaded": ("网络校验缓存", "safe", "预加载元数据缓存"),
+    "firstpartysets": ("网络校验缓存", "safe", "预加载元数据缓存"),
+    "privacysandboxattestationspreloaded": ("网络校验缓存", "safe", "隐私沙盒元数据缓存"),
+    "sslerrorassistant": ("网络校验缓存", "safe", "SSL 错误助手缓存"),
+    "zxcvbnData".lower(): ("网络校验缓存", "safe", "密码强度词典缓存"),
+    "dictionaries": ("网络校验缓存", "safe", "拼写词典缓存"),
+    "interestgroups": ("浏览器/应用缓存", "safe", "广告/兴趣分组缓存"),
+    "privateaggregation": ("浏览器/应用缓存", "safe", "聚合统计缓存"),
+    "__pycache__": ("Python 缓存", "safe", "Python 字节码缓存，会自动重新生成"),
+    "editor-sdk-backup": ("编辑器缓存", "safe", "编辑器 SDK 备份缓存"),
+    # v2.1 深度分析新增
+    "codecache": ("浏览器/应用缓存", "safe", "内置应用编译缓存，程序会自动重建"),
+    ".env_caches": ("沙箱环境缓存", "safe", "沙箱环境依赖缓存，按需自动重建；不影响程序运行"),
+    "playbook-covers": ("封面缩略图缓存", "safe", "封面图片缓存，会自动重新下载；不影响运行"),
+    "xdg-cache": ("CLI 缓存", "safe", "命令行工具缓存，会自动重建；不影响运行"),
+    "icons": ("图标资源缓存", "safe", "连接器图标资源缓存，会自动重新获取"),
+}
+
+LOG_NAMES = {
+    "logs": ("日志与诊断", "low", "运行日志，不影响程序功能，清理后仅无法回看历史排障信息"),
+    "log": ("日志与诊断", "low", "运行日志，不影响程序功能"),
+    "local traces": ("日志与诊断", "low", "本地追踪日志，不影响运行"),
+    "browsermetrics": ("日志与诊断", "low", "性能与崩溃指标采集文件，不影响运行"),
+    "crashpad": ("崩溃转储", "low", "崩溃报告与转储，不影响运行，仅丢失崩溃排障材料"),
+    "crashdumps": ("崩溃转储", "low", "崩溃转储文件，不影响运行"),
+    "diagnostics": ("日志与诊断", "low", "诊断输出，不影响运行"),
+    "pending-telemetry": ("日志与诊断", "low", "待上报遥测数据，不影响运行"),
+    "usage-log.json": ("日志与诊断", "low", "用量统计日志，不影响运行"),
+    "audit-log": ("日志与诊断", "low", "审计日志，不影响运行"),
+    "shell-outputs": ("临时文件", "low", "命令输出临时文件，可能影响回看历史命令输出，不影响程序运行"),
+    "knowledge-upload-tmp": ("临时文件", "low", "知识库上传临时文件，不影响运行"),
+    "tmp": ("临时文件", "low", "临时目录，不影响程序运行"),
+    "temp": ("临时文件", "low", "临时目录，不影响程序运行"),
+    "aha-ipc-files": ("临时文件", "low", "进程间通信临时文件，退出程序后可清理"),
+    # v2.1 深度分析新增
+    "traces": ("日志与诊断", "low", "按进程号存放的追踪日志，不影响程序运行，仅丢失排障线索"),
+    "tool-output": ("临时文件", "low", "命令行工具输出临时记录，不影响程序运行"),
+    "unet": ("日志与诊断", "low", "本地事件与网络诊断记录（LevelDB 埋点），不影响程序运行"),
+    "repair": ("修复与诊断缓存", "low", "修复工具缓存与诊断报告（含 cache/report），不影响程序运行"),
+}
+
+DB_SUFFIXES = (".db", ".db-shm", ".db-wal", ".sqlite", ".sqlite3", ".ldb")
+LOG_SUFFIXES = (".log", ".pma", ".dmp", ".old", ".tmp", ".etl", ".trace")
+LOG_EXACT_FILES = {"log", "log.old", "browser metrics-spare.pma", "crashpadmetrics-active.pma",
+                   "crashpadmetrics.pma"}
+
+UPDATE_NAMES = {
+    "update": ("更新与安装缓存", "medium", "应用更新包下载缓存，不影响程序运行，清理后可能需要重新下载更新包"),
+    "update_download": ("更新与安装缓存", "medium", "应用更新包下载缓存，不影响程序运行，清理后可能需要重新下载"),
+    "qianwenupdater": ("更新与安装缓存", "medium", "千问更新程序缓存，清理后下次更新会重新下载"),
+    "installer": ("更新与安装缓存", "medium", "安装包缓存，清理后可能需要重新下载安装包"),
+    "doctor_update": ("更新与安装缓存", "medium", "更新组件缓存"),
+    "qwapps-staging": ("更新与安装缓存", "medium", "应用暂存区，清理可能导致待安装更新重新下载"),
+    "staging": ("更新与安装缓存", "medium", "暂存目录，清理可能触发重新下载"),
+    "package cache": ("更新与安装缓存", "medium", "安装包缓存"),
+    "updatedownloads": ("更新与安装缓存", "medium", "更新下载包"),
+    "pulseupdatedownloads": ("更新与安装缓存", "medium", "更新下载包"),
+    "versions": ("更新与安装缓存", "medium", "多版本安装缓存，清理可能删除旧版本回退能力"),
+    # v2.1 深度分析新增
+    "hot_fix": ("热修复资源缓存", "medium", "历史版本热修复前端资源包，不影响核心运行；清理后可能需重新下载，建议退出程序后清理"),
+    ".prepared_packages": ("沙箱预置包缓存", "medium", "沙箱预置依赖包缓存，不影响核心运行；清理后可能重新解压/下载，建议退出程序后清理"),
+    ".preparing": ("临时准备区", "medium", "沙箱环境准备中的临时文件，可能影响尚未完成的环境初始化，不影响程序运行"),
+    ".staging": ("临时暂存区", "medium", "连接器临时暂存目录，不影响核心运行"),
+    ".artifact_staging": ("临时暂存区", "medium", "连接器产物暂存目录，不影响核心运行"),
+    "downloads": ("下载安装包缓存", "medium", "下载的工具/安装包缓存，需要时会自动重新下载，不影响程序运行"),
+    "legacy": ("旧版市场缓存", "medium", "旧版连接器市场缓存，可能影响离线安装回退，不影响程序运行"),
+    "service worker": ("离线资源缓存", "medium", "Service Worker 离线脚本缓存，会自动重新下载，不影响程序运行"),
+}
+
+SESSION_NAMES = {
+    "session storage": ("临时会话状态", "medium", "浏览器会话存储，清理后当前未保存的页面状态会丢失，不会导致登出"),
+    "blob_storage": ("临时会话状态", "medium", "临时二进制对象存储，可能影响尚未完成的文件上传/下载"),
+    "extension rules": ("扩展缓存", "medium", "扩展规则编译缓存，会重建"),
+    "extension scripts": ("扩展缓存", "medium", "扩展脚本缓存，会重建"),
+    "extension state": ("扩展缓存", "medium", "扩展状态缓存，可能重置部分扩展临时状态"),
+    "partitions": ("临时会话状态", "medium", "隔离分区数据，可能含临时登录态，谨慎清理"),
+    "downloadmetadata": ("临时会话状态", "medium", "下载记录元数据"),
+    "shell-snapshots": ("临时会话状态", "medium", "命令行快照，影响历史回溯，不影响运行"),
+    "file-history": ("临时会话状态", "medium", "文件访问历史，不影响运行"),
+    "changes-detail": ("临时会话状态", "medium", "变更明细缓存，不影响运行"),
+    "changes-index": ("临时会话状态", "medium", "变更索引缓存，不影响运行"),
+    "artifact-index": ("临时会话状态", "medium", "产物索引缓存，不影响运行"),
+    "file-tree-manifests": ("临时会话状态", "medium", "文件树缓存，不影响运行"),
+    "product-snapshots": ("临时会话状态", "medium", "产品快照缓存，不影响运行"),
+    "mcp-tool-list.json": ("临时会话状态", "medium", "MCP 工具列表缓存，会重新获取"),
+    "plugin-status-daily.json": ("临时会话状态", "medium", "插件状态缓存，会重新生成"),
+    # v2.3 智能体产物目录
+    "modify_backup_v2": ("智能体产物快照", "medium", "会话内文件修改快照与可回滚产物，不影响程序运行；清理后无法回滚历史文件版本"),
+    "modify_backup": ("智能体产物快照", "medium", "旧版会话文件修改快照产物，不影响程序运行；清理后无法回滚历史文件版本"),
+    "opencode-plugin-artifacts": ("插件产物缓存", "medium", "插件运行产生的对象产物缓存，不影响程序运行；清理后可能重新生成"),
+    "attachment-staging": ("附件暂存产物", "medium", "附件上传/下载暂存目录，可能影响未完成的附件传输，不影响程序运行"),
+    ".skills.installing": ("技能安装暂存", "medium", "技能安装中的临时暂存目录，不影响程序运行"),
+}
+
+# 名称中包含这些片段的目录/文件，默认保护（避免误伤 DOT 开头的个人目录等）
+PROTECTED_SUBSTRINGS = (
+    "user-", "key", "token", "secret", "credential", "password", "cert",
+)
+
+
+def expand_path(pattern):
+    return os.path.normpath(os.path.expandvars(os.path.expanduser(pattern)))
+
+
+NEVER_DELETE_SET = {expand_path(p).casefold() for p in NEVER_DELETE_EXACT}
+# 这些目录禁止整体删除，但必须继续展开扫描其内部缓存
+NO_DELETE_BUT_EXPAND = {
+    expand_path(p).casefold() for p in (
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data",
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default",
+        "%LOCALAPPDATA%\\Doubao\\User Data",
+        "%LOCALAPPDATA%\\Doubao\\User Data\\Default",
+        "%LOCALAPPDATA%\\Qianwen\\User Data",
+        "%LOCALAPPDATA%\\Qianwen\\User Data\\Default",
+        "%APPDATA%\\QwenWorkCN",
+        "%USERPROFILE%\\.qwenworkcn",
+        "%USERPROFILE%\\.workbuddy-ai",
+        "%USERPROFILE%\\.workbuddy",
+        "%USERPROFILE%\\.cache\\pip",
+        "%USERPROFILE%\\.cache\\npm",
+        "%USERPROFILE%\\.cache\\uv",
+        "%USERPROFILE%\\.cache\\huggingface",
+        # 沙箱环境 / 连接器运行时：禁止整体删除，但可展开清理内部缓存与暂存区
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default\\sandbox_envs_dir",
+        "%LOCALAPPDATA%\\Doubao\\User Data\\Default\\sandbox_envs_dir",
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default\\connector_runtime",
+        "%LOCALAPPDATA%\\Doubao\\User Data\\Default\\connector_runtime",
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data\\aha\\users",
+        "%LOCALAPPDATA%\\Doubao\\User Data\\aha\\users",
+        "%LOCALAPPDATA%\\DoubaoWork\\User Data\\repair",
+        "%LOCALAPPDATA%\\Doubao\\User Data\\repair",
+        # WorkBuddy / WorkBuddy AI 内置浏览器目录
+        "%USERPROFILE%\\.workbuddy\\app",
+        "%USERPROFILE%\\.workbuddy-ai\\app",
+        "%USERPROFILE%\\.workbuddy\\app\\session",
+        "%USERPROFILE%\\.workbuddy-ai\\app\\session",
+        # 千问下载与 CLI 缓存容器
+        "%USERPROFILE%\\.qwenworkcn\\qxc",
+        "%USERPROFILE%\\.qwenworkcn\\.harness",
+        "%USERPROFILE%\\.qwenworkcn\\.harness\\flash-cli",
+        "%USERPROFILE%\\.qwenworkcn\\.harness\\flash-cli\\qwenwork",
+        # 智能体产物目录：容器禁止整体删除，继续展开识别内部快照与产物缓存
+        "%USERPROFILE%\\.workbuddy-ai\\workspace",
+        "%USERPROFILE%\\.workbuddy-ai\\workspace\\sessions",
+        "%USERPROFILE%\\.workbuddy\\workspace",
+        "%USERPROFILE%\\.workbuddy\\workspace\\sessions",
+        "%APPDATA%\\QwenWorkCN\\agent-runtime",
+        "%APPDATA%\\QwenWorkCN\\agent-runtime\\opencode-plugin-artifacts",
+        "%APPDATA%\\QwenWorkCN\\agent-runtime\\opencode-plugin-artifacts\\v1",
+    )
+}
+SESSION_CONTAINER_SET = {
+    expand_path("%USERPROFILE%\\.workbuddy-ai\\workspace\\sessions").casefold(),
+    expand_path("%USERPROFILE%\\.workbuddy\\workspace\\sessions").casefold(),
+}
+
+
+def should_expand_dir(path):
+    """是否允许继续展开该受保护容器目录。"""
+    f = os.path.normcase(os.path.abspath(path)).casefold()
+    if f in NO_DELETE_BUT_EXPAND:
+        return True
+    # 动态允许 workspace/sessions/<会话ID> 一层
+    return os.path.normcase(os.path.dirname(path)).casefold() in SESSION_CONTAINER_SET
+TARGET_ROOT_SET = set()
+for _t in TARGETS:
+    for _p, _ in _t["roots"]:
+        TARGET_ROOT_SET.add(expand_path(_p).casefold())
+
+
+def is_reparse(path):
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x400) or os.path.islink(path)
+    except OSError:
+        return False
+
+
+def is_within(path, root):
+    p = os.path.normcase(os.path.abspath(path)).casefold()
+    r = os.path.normcase(os.path.abspath(root)).casefold()
+    return p == r or p.startswith(r.rstrip("\\") + "\\")
+
+
+def classify(full_path, name, is_dir, rel_parts):
+    """返回 (类别, 影响等级, 运行影响说明)"""
+    low = name.lower()
+    folded = full_path.casefold()
+
+    # 0. 符号链接 / 联接点：一律保护
+    try:
+        if is_reparse(full_path):
+            return ("链接/重解析点", "protected", "链接或联接点，为避免误删目标数据，禁止清理")
+    except OSError:
+        pass
+
+    # 1. 绝对禁止删除的路径
+    if folded in NEVER_DELETE_SET:
+        return ("核心目录", "protected", "应用根/用户核心目录，禁止整体清理；请展开后仅勾选内部缓存项")
+
+    # 2. 精确保护名单（最高优先级，防止缓存名覆盖）
+    if low in PROTECTED_NAMES:
+        cat, lvl, desc = PROTECTED_NAMES[low]
+        return (cat, lvl, desc + "（不影响运行，但会导致功能/数据异常，禁止清理）")
+
+    # 数据库文件一律保护，避免破坏凭据、消息与任务记录
+    if not is_dir and low.endswith(DB_SUFFIXES):
+        return ("本地数据库", "protected", "数据库或索引文件，属于程序核心数据，禁止清理")
+
+    # 针对日志文件名（如 LOG / LOG.old / xxx.pma），优先按日志文件处理
+    if not is_dir and (low in LOG_EXACT_FILES or low.endswith(LOG_SUFFIXES)):
+        return ("日志与诊断", "low", "运行/诊断文件，清理不影响程序运行，仅丢失排障线索")
+
+    # 保护路径片段（含凭据/密钥字样）
+    if any(s in low for s in PROTECTED_SUBSTRINGS):
+        return ("凭据与密钥", "protected", "名称包含凭据/密钥特征，禁止清理以防账号或授权异常")
+
+    # 3. 精确缓存名单
+    if low in CACHE_NAMES:
+        cat, lvl, desc = CACHE_NAMES[low]
+        return (cat, lvl, desc + "；不影响程序运行")
+
+    # 4. 精确日志/临时名单
+    if low in LOG_NAMES:
+        cat, lvl, desc = LOG_NAMES[low]
+        return (cat, lvl, desc)
+
+    # 5. 更新包/安装缓存
+    if low in UPDATE_NAMES:
+        cat, lvl, desc = UPDATE_NAMES[low]
+        return (cat, lvl, desc + "；不影响程序运行")
+    if any(s in low for s in ("updater", "updatedownload", "-updater")):
+        return ("更新与安装缓存", "medium", "更新组件缓存，清理后可能重新下载；不影响程序运行")
+
+    # 6. 临时会话/状态
+    if low in SESSION_NAMES:
+        cat, lvl, desc = SESSION_NAMES[low]
+        return (cat, lvl, desc)
+
+    # 7. 通用目录名推断（仅在已处于扫描根目录内时）
+    if is_dir:
+        if low.endswith("cache") and len(low) <= 24:
+            return ("应用缓存", "safe", "缓存目录，程序会自动重建；不影响程序运行")
+        if low in ("crashpad", "reports", "crashreports"):
+            return ("崩溃转储", "low", "崩溃报告目录，不影响程序运行")
+        if low.endswith("logs") or low == "telemetry":
+            return ("日志与诊断", "low", "日志目录，不影响程序运行")
+    else:
+        if low.endswith((".pyc", ".pyo")):
+            return ("Python 缓存", "safe", "Python 字节码缓存，会自动重新生成；不影响运行")
+        if low.endswith((".cache", ".cached")):
+            return ("应用缓存", "safe", "缓存文件，会自动重建；不影响运行")
+
+    # 8. 默认保护（白名单原则：未识别的一律不清理）
+    return ("其他业务/未知数据", "protected", "未识别为缓存或临时文件，默认保护，禁止清理以确保程序正常运行")
+
+
+def dir_stats(path, max_files=20000):
+    """统计目录大小与文件数，跳过重解析点，容错处理。"""
+    total = 0
+    count = 0
+    stack = [path]
+    while stack and count < max_files:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_symlink() or (getattr(e.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                            count += 1
+                            if count >= max_files:
+                                break
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total, count
+
+
+def get_running_targets():
+    """通过 tasklist 检测目标程序是否正在运行。"""
+    running = {}
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stderr=subprocess.DEVNULL, timeout=8,
+        ).decode("utf-8", errors="ignore")
+    except Exception:
+        return running
+    lines = [ln.strip().strip('"').split('","') for ln in out.splitlines() if ln.strip()]
+    procs = [(parts[0].lower().rstrip('"')) for parts in lines if parts]
+    for t in TARGETS:
+        hits = sorted({p for p in t["processes"] if p.lower() in procs})
+        if hits:
+            running[t["id"]] = hits
+    return running
+
+
+def format_size(n):
+    if n < 1024:
+        return f"{n} B"
+    for unit in ("KB", "MB", "GB"):
+        n /= 1024.0
+        if n < 1024 or unit == "GB":
+            return f"{n:.2f} {unit}"
+
+
+class Item:
+    __slots__ = ("key", "target_id", "target_name", "path", "name", "is_dir",
+                 "category", "impact", "reason", "size", "file_count", "mtime",
+                 "preview", "selected")
+
+    def __init__(self, **kw):
+        for k in self.__slots__:
+            setattr(self, k, kw.get(k))
+        self.selected = False
+
+
+# --------------------------------------------------------------------------- #
+# 回收站删除 (Windows SHFileOperationW)
+# --------------------------------------------------------------------------- #
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.WORD),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", wintypes.LPVOID),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+FO_DELETE = 3
+FOF_ALLOWUNDO = 0x0040
+FOF_NOCONFIRMATION = 0x0010
+FOF_SILENT = 0x0004
+FOF_NOERRORUI = 0x0400
+
+
+def send_to_recycle_bin(path):
+    clean = os.path.normpath(path).rstrip("\\")
+    if not clean or clean == os.path.splitdrive(clean)[0] + "\\":
+        return False, "拒绝删除盘符根目录"
+    op = SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = clean + "\0\0"
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+    try:
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    except Exception as e:
+        return False, f"系统调用失败: {e}"
+    if rc != 0 or op.fAnyOperationsAborted:
+        return False, f"回收站操作返回码 {rc}"
+    if os.path.exists(clean):
+        return False, "文件仍存在（可能被占用或路径过长）"
+    return True, "已移入回收站"
+
+
+def backup_item(src, backup_root, target_id):
+    """把单个条目按相对结构备份到 backup_root，返回 (是否成功, 备份路径, 说明)"""
+    try:
+        drive, _ = os.path.splitdrive(src)
+        rel = os.path.relpath(src, drive + "\\")
+        dst = os.path.join(backup_root, target_id, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        # 校验存在性
+        if not os.path.exists(dst):
+            return False, dst, "备份目标不存在"
+        return True, dst, "备份完成"
+    except Exception as e:
+        return False, "", str(e)
+
+
+def enable_tree_column_resize(tree, min_width=45):
+    """允许在表头分隔线拖动调整列宽（含「路径」列），并显示可拖拽光标。"""
+    st = {"col": None, "x": 0, "w": 0}
+
+    def _motion(e):
+        try:
+            tree.configure(cursor="sizeew" if tree.identify_region(e.x, e.y) == "separator" else "")
+        except tk.TclError:
+            pass
+
+    def _press(e):
+        try:
+            if tree.identify_region(e.x, e.y) != "separator":
+                return
+            col = tree.identify_column(max(0, e.x - 3))
+            if not col or col == "#0":
+                return
+            st["col"], st["x"], st["w"] = col, e.x, int(tree.column(col, "width"))
+        except tk.TclError:
+            st["col"] = None
+
+    def _drag(e):
+        if st["col"]:
+            try:
+                tree.column(st["col"], width=max(min_width, st["w"] + (e.x - st["x"])))
+            except tk.TclError:
+                pass
+
+    def _release(_e):
+        st["col"] = None
+
+    tree.bind("<Motion>", _motion, add="+")
+    tree.bind("<ButtonPress-1>", _press, add="+")
+    tree.bind("<B1-Motion>", _drag, add="+")
+    tree.bind("<ButtonRelease-1>", _release, add="+")
+
+
+class AutoScrollbar(ttk.Scrollbar):
+    """可拖动滑块/箭头的滚动条：仅当内容超出可视区域时显示，否则自动隐藏。"""
+
+    def __init__(self, master=None, **kw):
+        super().__init__(master, **kw)
+        self._layout = None
+        self._kw = {}
+        self._visible = True
+
+    def pack(self, **kw):
+        self._layout, self._kw, self._visible = "pack", dict(kw), True
+        super().pack(**kw)
+
+    def grid(self, **kw):
+        self._layout, self._kw, self._visible = "grid", dict(kw), True
+        super().grid(**kw)
+
+    def set(self, lo, hi):
+        need = not (float(lo) <= 0.0 and float(hi) >= 1.0)
+        try:
+            if need and not self._visible and self._layout:
+                (self.grid if self._layout == "grid" else self.pack)(**self._kw)
+                self._visible = True
+            elif not need and self._visible:
+                (self.grid_remove if self._layout == "grid" else self.pack_forget)()
+                self._visible = False
+        except tk.TclError:
+            pass
+        super().set(lo, hi)
+
+
+def attach_scrollbars(widget, frame, horizontal=True):
+    """在 frame（同时为 widget 的父容器）内网格布局：左右垂直 + 底部水平按需滚动条。"""
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(0, weight=1)
+    vl = AutoScrollbar(frame, orient="vertical", command=widget.yview)
+    vr = AutoScrollbar(frame, orient="vertical", command=widget.yview)
+    vl.grid(row=0, column=0, sticky="ns")
+    widget.grid(row=0, column=1, sticky="nsew")
+    vr.grid(row=0, column=2, sticky="ns")
+    widget.configure(yscrollcommand=lambda *a: (vl.set(*a), vr.set(*a)))
+    if horizontal:
+        hl = AutoScrollbar(frame, orient="horizontal", command=widget.xview)
+        widget.configure(xscrollcommand=hl.set)
+        hl.grid(row=1, column=1, sticky="ew")
+    return frame
+
+
+def attach_tree_tooltip(tree, app):
+    """鼠标悬停在路径/类型/中文解释列时，完整显示被截断的内容。"""
+    state = {"win": None, "after": None, "text": ""}
+    col_idx = {"#3": 2, "#4": 3, "#7": 6}
+
+    def hide():
+        if state["after"]:
+            try:
+                tree.after_cancel(state["after"])
+            except tk.TclError:
+                pass
+            state["after"] = None
+        if state["win"]:
+            try:
+                state["win"].destroy()
+            except tk.TclError:
+                pass
+            state["win"] = None
+
+    def show(x, y, text):
+        hide()
+        if not text:
+            return
+        C = app.C
+        w = tk.Toplevel(tree)
+        w.wm_overrideredirect(True)
+        w.wm_geometry(f"+{x + 14}+{y + 18}")
+        f = tk.Frame(w, bg=C["SURFACE"], highlightbackground=C["BORDER"],
+                     highlightthickness=1, padx=9, pady=7)
+        f.pack()
+        tk.Label(f, text=text, bg=C["SURFACE"], fg=C["FG"], justify="left",
+                 wraplength=540, font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        state["win"] = w
+
+    def on_motion(e):
+        row = tree.identify_row(e.y)
+        col = tree.identify_column(e.x)
+        if not row or col not in col_idx:
+            hide()
+            return
+        vals = tree.item(row, "values")
+        idx = col_idx[col]
+        text = vals[idx] if idx < len(vals) else ""
+        if text == state["text"] and state["win"] is not None:
+            return
+        state["text"] = text
+        if state["after"]:
+            try:
+                tree.after_cancel(state["after"])
+            except tk.TclError:
+                pass
+        state["after"] = tree.after(300, lambda x=e.x_root, y=e.y_root, t=text: show(x, y, t))
+
+    tree.bind("<Motion>", on_motion, add="+")
+    tree.bind("<Leave>", lambda e: hide(), add="+")
+    tree.bind("<ButtonPress-1>", lambda e: hide(), add="+")
+    tree.bind("<Button-3>", lambda e: hide(), add="+")
+
+
+# --------------------------------------------------------------------------- #
+# GUI
+# --------------------------------------------------------------------------- #
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"{APP_TITLE} v{APP_VERSION}")
+        self.root.geometry("1440x980")
+        self.root.minsize(1180, 780)
+
+        self.mode = "dark"
+        self.C = THEMES[self.mode]
+        self._themed = []
+        self.detail_windows = []
+        self.preset_btns = {}
+
+        self.items = []
+        self.by_key = {}
+        self.q = queue.Queue()
+        self.scanning = False
+        self.cleaning = False
+        self.running_procs = {}
+
+        self.apply_theme()
+        self._build()
+        self._poll()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # -------- 主题与通用组件 -------- #
+    def _color(self, key):
+        return self.C.get(key, key)
+
+    def _reg(self, widget, **opts):
+        self._themed.append((widget, opts))
+        return widget
+
+    def apply_theme(self):
+        C = THEMES[self.mode]
+        self.C = C
+        self.root.configure(bg=C["BG"])
+        st = ttk.Style(self.root)
+        st.theme_use("clam")
+        st.configure(".", background=C["BG"], foreground=C["FG"], borderwidth=0,
+                     font=("Microsoft YaHei UI", 10))
+        st.configure("TFrame", background=C["BG"])
+        st.configure("Card.TFrame", background=C["SURFACE"], relief="flat")
+        st.configure("TLabel", background=C["BG"], foreground=C["FG"])
+        st.configure("Card.TLabel", background=C["SURFACE"], foreground=C["FG"])
+        st.configure("Muted.TLabel", background=C["BG"], foreground=C["MUTED"])
+        st.configure("CardMuted.TLabel", background=C["SURFACE"], foreground=C["MUTED"])
+        st.configure("Header.TLabel", background=C["BG"], foreground=C["FG"],
+                     font=("Microsoft YaHei UI", 18, "bold"))
+        st.configure("TCheckbutton", background=C["SURFACE"], foreground=C["FG"],
+                     focuscolor=C["SURFACE"], indicatorcolor=C["SURFACE2"])
+        st.map("TCheckbutton", background=[("active", C["SURFACE"])],
+               indicatorcolor=[("selected", C["ACCENT"]), ("disabled", C["BORDER"])])
+        st.configure("Target.TCheckbutton", background=C["SURFACE"], foreground=C["FG"],
+                     focuscolor=C["SURFACE"], indicatorcolor=C["SURFACE2"],
+                     font=("Microsoft YaHei UI", 11, "bold"))
+        st.map("Target.TCheckbutton", background=[("active", C["SURFACE"])],
+               indicatorcolor=[("selected", C["ACCENT"]), ("disabled", C["BORDER"])])
+        st.configure("Treeview", background=C["SURFACE2"], fieldbackground=C["SURFACE2"],
+                     foreground=C["FG"], rowheight=30, borderwidth=0,
+                     font=("Microsoft YaHei UI", 9))
+        st.configure("Treeview.Heading", background=C["SURFACE"], foreground=C["MUTED"],
+                     font=("Microsoft YaHei UI", 9, "bold"), relief="flat")
+        st.map("Treeview.Heading", background=[("active", C["SURFACE2"])])
+        st.configure("TProgressbar", background=C["ACCENT"], troughcolor=C["SURFACE2"],
+                     borderwidth=0, thickness=8)
+        st.configure("TScrollbar", background=C["SURFACE2"], troughcolor=C["SURFACE"],
+                     arrowcolor=C["MUTED"], borderwidth=0)
+
+        if hasattr(self, "tree"):
+            for tag, key in (("safe", "GREEN"), ("low", "CYAN"),
+                             ("medium", "ORANGE"), ("protected", "MUTED")):
+                self.tree.tag_configure(tag, foreground=C[key])
+            self.tree.tag_configure("sel", background=C["SEL_BG"])
+        if hasattr(self, "detail_text"):
+            for tag, key in (("muted", "MUTED"), ("green", "GREEN"),
+                             ("orange", "ORANGE"), ("red", "RED")):
+                self.detail_text.tag_configure(tag, foreground=C[key])
+        for w, opts in list(self._themed):
+            try:
+                if not w.winfo_exists():
+                    self._themed.remove((w, opts))
+                    continue
+                w.configure(**{k: self._color(v) for k, v in opts.items()})
+            except tk.TclError:
+                self._themed.remove((w, opts))
+        if hasattr(self, "switch_canvas"):
+            self._draw_switch()
+        if hasattr(self, "logo_canvas"):
+            self._draw_logo()
+        if hasattr(self, "preset_btns"):
+            self._highlight_preset_buttons()
+        for dw in getattr(self, "detail_windows", []):
+            try:
+                for tag, key in (("safe", "GREEN"), ("low", "CYAN"),
+                                 ("medium", "ORANGE"), ("protected", "MUTED")):
+                    dw.tree.tag_configure(tag, foreground=C[key])
+                dw.tree.tag_configure("sel", background=C["SEL_BG"])
+            except tk.TclError:
+                pass
+
+    def _toggle_theme(self):
+        self.mode = "light" if self.mode == "dark" else "dark"
+        self.apply_theme()
+
+    def _draw_switch(self):
+        """圆角日/夜间切换滑块：胶囊描边 + 内轨 + 带光影的圆形滑块。"""
+        c = self.switch_canvas
+        C = self.C
+        c.delete("all")
+        on = (self.mode == "light")
+        border = C["BORDER"]
+        # 圆角外框
+        c.create_oval(1, 1, 27, 29, fill=border, outline="")
+        c.create_oval(41, 1, 67, 29, fill=border, outline="")
+        c.create_rectangle(14, 1, 54, 29, fill=border, outline="")
+        # 圆角内轨
+        track = C["ACCENT"] if on else C["SWITCH_OFF"]
+        c.create_oval(3, 3, 25, 27, fill=track, outline="")
+        c.create_oval(43, 3, 65, 27, fill=track, outline="")
+        c.create_rectangle(14, 3, 54, 27, fill=track, outline="")
+        kx = 53 if on else 15
+        c.create_oval(kx - 10, 5, kx + 10, 25, fill=border, outline="")
+        c.create_oval(kx - 10, 3, kx + 10, 23, fill=C["WHITE"], outline="")
+        c.create_text(kx, 13, text="☀" if on else "☾", fill=track,
+                      font=("Segoe UI Symbol", 9, "bold"))
+        self.mode_label.configure(text="日间" if on else "夜间")
+
+    _LOGO_GRADIENT_DARK = ("#38e8ff", "#4da3ff", "#a78bfa", "#f472b6", "#fbbf24")
+    _LOGO_GRADIENT_LIGHT = ("#0284c7", "#2563eb", "#7c3aed", "#db2777", "#ea580c")
+    _LOGO_GRADIENT_HOVER = ("#7ef4ff", "#74bdff", "#cbb0ff", "#ff9ed0", "#ffd97a")
+    AUTHOR_URL = "https://aslien.github.io"
+
+    def _make_gradient_text(self, text, font_size=17, bold=True, hover=False):
+        """用 Pillow 渲染透明底彩色渐变文字，返回 tk PhotoImage；失败时返回 None。"""
+        if not HAS_PIL:
+            return None
+        scale = 3
+        font_file = "msyhbd.ttc" if bold else "msyh.ttc"
+        font_path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", font_file)
+        try:
+            font = PILImageFont.truetype(font_path, font_size * scale)
+        except Exception:
+            try:
+                font = PILImageFont.load_default(size=font_size * scale)
+            except Exception:
+                return None
+        probe = PILImageDraw.Draw(PILImage.new("L", (8, 8), 0))
+        box = probe.textbbox((0, 0), text, font=font)
+        pad = 5 * scale
+        w = max(1, box[2] - box[0] + pad * 2)
+        h = max(1, box[3] - box[1] + pad * 2)
+        mask = PILImage.new("L", (w, h), 0)
+        PILImageDraw.Draw(mask).text((pad - box[0], pad - box[1]), text,
+                                     font=font, fill=255)
+        stops = (self._LOGO_GRADIENT_HOVER if hover and self.mode == "dark"
+                 else (self._LOGO_GRADIENT_LIGHT if self.mode == "light"
+                       else self._LOGO_GRADIENT_DARK))
+        colors = [tuple(int(s[i:i + 2], 16) for i in (1, 3, 5)) for s in stops]
+        grad = PILImage.new("RGB", (w, h))
+        px = grad.load()
+        last = max(1, w - 1)
+        for x in range(w):
+            t = x / last * (len(colors) - 1)
+            idx = min(int(t), len(colors) - 2)
+            f = t - idx
+            rgb = tuple(int(colors[idx][k] + (colors[idx + 1][k] - colors[idx][k]) * f)
+                        for k in range(3))
+            for y in range(h):
+                px[x, y] = rgb
+        img = PILImage.new("RGBA", (w, h), (0, 0, 0, 0))
+        img.paste(grad, (0, 0), mask)
+        img = img.resize((max(1, w // scale), max(1, h // scale)), PILImage.LANCZOS)
+        return PILImageTk.PhotoImage(img)
+
+    def _draw_logo(self):
+        """主界面右上角「作者：ASlien」彩色渐变徽标，提示点击访问作者主页。"""
+        c = self.logo_canvas
+        C = self.C
+        c.delete("all")
+        c.configure(bg=C["BG"])
+        hover = getattr(self, "_logo_hover", False)
+        bg = C["HOVER"] if hover else C["SURFACE"]
+        w, h, r = 214, 40, 12
+        c.create_oval(1, 1, 1 + 2 * r, 1 + 2 * r, fill=bg, outline="")
+        c.create_oval(w - 1 - 2 * r, 1, w - 1, 1 + 2 * r, fill=bg, outline="")
+        c.create_oval(1, h - 1 - 2 * r, 1 + 2 * r, h - 1, fill=bg, outline="")
+        c.create_oval(w - 1 - 2 * r, h - 1 - 2 * r, w - 1, h - 1, fill=bg, outline="")
+        c.create_rectangle(1 + r, 1, w - 1 - r, h - 1, fill=bg, outline="")
+        badge = C["ACCENT"] if hover else C["BORDER"]
+        c.create_oval(13, 10, 33, 30, fill=badge, outline="")
+        c.create_text(23, 20, text="✦", fill=C["WHITE"],
+                      font=("Segoe UI Symbol", 10, "bold"))
+
+        text = "作者：ASlien"
+        photo = self._make_gradient_text(text, font_size=17, bold=True, hover=hover)
+        if photo is not None:
+            self._logo_photo = photo  # 防止被 GC 回收
+            c.create_image(40, 0, image=photo, anchor="nw")
+        else:
+            # 无 Pillow 时退化为逐字渐变色
+            stops = (self._LOGO_GRADIENT_HOVER if hover and self.mode == "dark"
+                     else (self._LOGO_GRADIENT_LIGHT if self.mode == "light"
+                           else self._LOGO_GRADIENT_DARK))
+            colors = [tuple(int(s[i:i + 2], 16) for i in (1, 3, 5)) for s in stops]
+            for idx, ch in enumerate(text):
+                t = idx / max(1, len(text) - 1) * (len(colors) - 1)
+                k = min(int(t), len(colors) - 2)
+                f = t - k
+                rgb = "#%02x%02x%02x" % tuple(
+                    int(colors[k][j] + (colors[k + 1][j] - colors[k][j]) * f)
+                    for j in range(3))
+                c.create_text(45 + idx * 16, 13, text=ch, fill=rgb, anchor="w",
+                              font=("Microsoft YaHei UI", 12, "bold"))
+        c.create_text(42, 33, text="点击访问作者主页 ↗", anchor="w",
+                      fill=C["ACCENT"] if hover else C["MUTED"],
+                      font=("Microsoft YaHei UI", 8))
+
+    def _logo_open(self, _event=None):
+        webbrowser.open(self.AUTHOR_URL)
+
+    def _logo_hover_set(self, val):
+        self._logo_hover = val
+        self._draw_logo()
+
+    def _btn(self, parent, text, cmd, bg="SURFACE2", fg="FG", width=None,
+             bold=False, padx=14, pady=7):
+        f = tkfont.Font(family="Microsoft YaHei UI", size=10,
+                        weight="bold" if bold else "normal")
+        act_bg = bg if bg in ("ACCENT", "RED") else "HOVER"
+        b = tk.Button(parent, text=text, command=cmd,
+                      bg=self._color(bg), fg=self._color(fg),
+                      activebackground=self._color(act_bg),
+                      activeforeground=self._color(fg),
+                      relief="flat", bd=0, padx=padx, pady=pady, font=f,
+                      cursor="hand2", highlightthickness=0)
+        if width:
+            b.configure(width=width)
+        return self._reg(b, bg=bg, fg=fg, activebackground=act_bg, activeforeground=fg)
+
+    def _tooltip_static(self, widget, text):
+        tip = {"win": None, "after": None}
+
+        def hide():
+            if tip["after"]:
+                try:
+                    widget.after_cancel(tip["after"])
+                except tk.TclError:
+                    pass
+                tip["after"] = None
+            if tip["win"]:
+                try:
+                    tip["win"].destroy()
+                except tk.TclError:
+                    pass
+                tip["win"] = None
+
+        def show(x, y):
+            hide()
+            C = self.C
+            w = tk.Toplevel(widget)
+            w.wm_overrideredirect(True)
+            w.wm_geometry(f"+{x + 12}+{y + 20}")
+            tk.Label(w, text=text, bg=C["SURFACE"], fg=C["FG"],
+                     highlightbackground=C["BORDER"], highlightthickness=1,
+                     padx=8, pady=4, font=("Microsoft YaHei UI", 9)).pack()
+            tip["win"] = w
+
+        def on_motion(e):
+            if tip["win"]:
+                return
+            hide()
+            tip["after"] = widget.after(350, lambda x=e.x_root, y=e.y_root: show(x, y))
+
+        widget.bind("<Motion>", on_motion)
+        widget.bind("<Leave>", lambda e: hide(), add="+")
+
+    def _icon_badge(self, parent, target):
+        glyph, color = target["icon"]
+        c = tk.Canvas(parent, width=22, height=22, bd=0,
+                      highlightthickness=0, bg=self._color("SURFACE"))
+        c.create_oval(1, 1, 21, 21, fill=color, outline="")
+        fs = 7 if len(glyph) > 1 else 9
+        c.create_text(11, 11, text=glyph, fill="#ffffff",
+                      font=("Microsoft YaHei UI", fs, "bold"))
+        return self._reg(c, bg="SURFACE")
+
+    def _build(self):
+        C = self.C
+        outer = tk.Frame(self.root, bg=C["BG"], padx=16, pady=12)
+        self._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1, minsize=900)
+        for r in range(5):
+            outer.rowconfigure(r, weight=0)
+        outer.rowconfigure(5, weight=4, minsize=160)
+        outer.rowconfigure(6, weight=2, minsize=210)
+
+        # 标题栏：左侧强调色条 + 标题，右侧「作者：ASlien」渐变徽标、皮肤滑块与功能按钮
+        head = tk.Frame(outer, bg=C["BG"])
+        self._reg(head, bg="BG")
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        acc = tk.Canvas(head, width=5, height=32, bd=0, highlightthickness=0, bg=C["BG"])
+        self._reg(acc, bg="BG")
+        acc.pack(side="left", padx=(0, 10))
+        acc.create_rectangle(0, 2, 5, 30, fill=C["ACCENT"], outline="")
+
+        title_col = tk.Frame(head, bg=C["BG"])
+        self._reg(title_col, bg="BG")
+        title_col.pack(side="left")
+        ttk.Label(title_col, text=APP_TITLE, style="Header.TLabel").pack(anchor="w")
+        ttk.Label(title_col, text="仅扫描 C 盘智能体缓存与产物 · 白名单识别 · 先备份再入回收站",
+                  style="Muted.TLabel").pack(anchor="w")
+
+        # 右上角「作者：ASlien」彩色渐变徽标（悬停提示，点击访问作者主页）
+        self.logo_canvas = tk.Canvas(head, width=214, height=40, bd=0,
+                                     highlightthickness=0, bg=C["BG"], cursor="hand2")
+        self._reg(self.logo_canvas, bg="BG")
+        self.logo_canvas.pack(side="right", padx=(0, 2))
+        self.logo_canvas.bind("<Button-1>", self._logo_open)
+        self.logo_canvas.bind("<Enter>", lambda e: self._logo_hover_set(True))
+        self.logo_canvas.bind("<Leave>", lambda e: self._logo_hover_set(False))
+        self._tooltip_static(self.logo_canvas, "点击访问作者主页 · https://aslien.github.io")
+        self._draw_logo()
+        self._btn(head, "规则与保护说明", self._show_rules).pack(side="right", padx=(0, 12))
+        self._btn(head, "导出扫描报告", self._export_report).pack(side="right", padx=(0, 8))
+
+        sw = tk.Frame(head, bg=C["BG"], padx=4, pady=2)
+        self._reg(sw, bg="BG")
+        sw.pack(side="right", padx=(0, 10))
+        self.mode_label = tk.Label(sw, text="夜间", bg=C["BG"], fg=C["MUTED"],
+                                   font=("Microsoft YaHei UI", 9, "bold"))
+        self._reg(self.mode_label, bg="BG", fg="MUTED")
+        self.mode_label.pack(side="left", padx=(0, 6))
+        self.switch_canvas = tk.Canvas(sw, width=68, height=30, bd=0,
+                                       highlightthickness=0, bg=C["BG"],
+                                       cursor="hand2")
+        self._reg(self.switch_canvas, bg="BG")
+        self.switch_canvas.pack(side="left")
+        self.switch_canvas.bind("<Button-1>", lambda e: self._toggle_theme())
+        self._draw_switch()
+
+        # 单行加粗大字扫描目标栏（节省纵向空间）
+        card = tk.Frame(outer, bg=C["SURFACE"], padx=12, pady=8,
+                        highlightbackground=C["BORDER"], highlightthickness=1)
+        self._reg(card, bg="SURFACE", highlightbackground="BORDER")
+        card.grid(row=1, column=0, sticky="ew")
+        self.target_vars = {}
+        title_font = tkfont.Font(family="Microsoft YaHei UI", size=12, weight="bold")
+        ttk.Label(card, text="扫描目标", font=title_font,
+                  foreground=C["ACCENT"], background=C["SURFACE"]).pack(side="left", padx=(0, 10))
+        self._reg(card.winfo_children()[-1], background="SURFACE", foreground="ACCENT")
+        sep = tk.Frame(card, bg=C["BORDER"], width=1, height=24)
+        self._reg(sep, bg="BORDER")
+        sep.pack(side="left", fill="y", padx=(0, 10))
+
+        cells = tk.Frame(card, bg=C["SURFACE"])
+        self._reg(cells, bg="SURFACE")
+        cells.pack(side="left", fill="x", expand=True)
+        for i, t in enumerate(TARGETS):
+            cell = tk.Frame(cells, bg=C["SURFACE"])
+            self._reg(cell, bg="SURFACE")
+            cell.grid(row=0, column=i, sticky="w", padx=(0, 6))
+            cells.columnconfigure(i, weight=1)
+            v = tk.BooleanVar(value=True)
+            self.target_vars[t["id"]] = v
+            self._icon_badge(cell, t).pack(side="left", padx=(0, 5))
+            cb = ttk.Checkbutton(cell, text=t["short"], variable=v, style="Target.TCheckbutton")
+            cb.pack(side="left")
+            self._tooltip_static(cb, t["name"])
+
+        self._btn(card, "全选", lambda: self._set_all_targets(True), width=5).pack(side="right", padx=(4, 0))
+        self._btn(card, "取消", lambda: self._set_all_targets(False), width=5).pack(side="right", padx=(0, 4))
+
+        # 扫描操作条
+        bar = tk.Frame(outer, bg=C["BG"])
+        self._reg(bar, bg="BG")
+        bar.grid(row=2, column=0, sticky="ew", pady=8)
+        self.scan_btn = self._btn(bar, "开始扫描", self._start_scan,
+                                  bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True)
+        self.scan_btn.pack(side="left")
+        self.prog = ttk.Progressbar(bar, mode="determinate", maximum=100)
+        self.prog.pack(side="left", fill="x", expand=True, padx=14)
+        self.status = ttk.Label(bar, text="就绪：点击「开始扫描」查看 C 盘占用（扫描不会修改任何文件）",
+                                style="Muted.TLabel")
+        self.status.pack(side="right")
+
+        # 运行进程警告
+        self.warn_frame = tk.Frame(outer, bg=C["WARN_BG"], padx=12, pady=7)
+        self._reg(self.warn_frame, bg="WARN_BG")
+        self.warn_label = tk.Label(self.warn_frame, bg=C["WARN_BG"], fg=C["WARN_FG"],
+                                   justify="left", font=("Microsoft YaHei UI", 9), anchor="w")
+        self._reg(self.warn_label, bg="WARN_BG", fg="WARN_FG")
+        self.warn_label.pack(fill="x")
+
+        # 汇总卡片（新增「智能体产物占用」，点击弹出对应明细窗口，可直接清理）
+        sumf = tk.Frame(outer, bg=C["BG"])
+        self._reg(sumf, bg="BG")
+        sumf.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        self.sum_labels = {}
+        card_defs = [
+            ("total", "扫描到总占用", "FG", "全部扫描项目", {"safe", "low", "medium", "protected"}, True, None),
+            ("cleanable", "可安全清理", "GREEN", "可安全清理明细（安全 + 低影响）", {"safe", "low"}, True, None),
+            ("artifacts", "智能体产物占用", "CYAN", "智能体产物占用明细", None, True, "artifacts"),
+            ("caution", "需谨慎（中影响）", "ORANGE", "需谨慎明细（中影响）", {"medium"}, True, None),
+            ("protected", "受保护（禁止清理）", "RED", "受保护项目（禁止清理）", {"protected"}, False, None),
+        ]
+        for idx, (key, title, color, win_title, impacts, allow_clean, tid) in enumerate(card_defs):
+            sumf.columnconfigure(idx, weight=1, uniform="sumcard")
+            c = tk.Frame(sumf, bg=C["SURFACE"], padx=12, pady=8, cursor="hand2")
+            self._reg(c, bg="SURFACE")
+            c.grid(row=0, column=idx, sticky="nsew", padx=(0, 8))
+            t1 = ttk.Label(c, text=title, style="CardMuted.TLabel")
+            t1.pack(anchor="w")
+            l = tk.Label(c, text="--", bg=C["SURFACE"], fg=C[color], anchor="w",
+                         font=("Microsoft YaHei UI", 15, "bold"))
+            self._reg(l, bg="SURFACE", fg=color)
+            l.pack(anchor="w", pady=(3, 0))
+            t2 = ttk.Label(c, text="点击查看明细 →", style="CardMuted.TLabel")
+            t2.pack(anchor="w")
+            cmd = lambda wt=win_title, im=impacts, ac=allow_clean, t=tid: self._open_detail(wt, im, ac, t)
+            for w in (c, t1, l, t2):
+                w.bind("<Button-1>", lambda e, fn=cmd: fn())
+                w.bind("<Enter>", lambda e, ww=c: ww.configure(bg=self._color("HOVER")))
+                w.bind("<Leave>", lambda e, ww=c: ww.configure(bg=self._color("SURFACE")))
+            self.sum_labels[key] = l
+
+        # 结果表格
+        tree_card = tk.Frame(outer, bg=C["SURFACE"], padx=10, pady=8)
+        self._reg(tree_card, bg="SURFACE")
+        tree_card.grid(row=5, column=0, sticky="nsew", pady=(0, 8))
+        tree_card.columnconfigure(0, weight=1)
+        tree_card.rowconfigure(0, weight=1)
+        tree_card.grid_propagate(False)
+        sf = tk.Frame(tree_card, bg=C["SURFACE"])
+        self._reg(sf, bg="SURFACE")
+        sf.grid(row=0, column=0, sticky="nsew")
+        sf.columnconfigure(1, weight=1)
+        sf.rowconfigure(0, weight=1)
+        sf.grid_propagate(False)
+        cols = ("sel", "app", "path", "type", "size", "impact", "note")
+        self.tree = ttk.Treeview(sf, columns=cols, show="headings", selectmode="extended")
+        headings = {
+            "sel": ("选", 42), "app": ("所属智能体", 140), "path": ("路径（C 盘，可拖动表头调宽）", 680),
+            "type": ("占用类型", 140), "size": ("占用大小", 105),
+            "impact": ("影响程度", 90), "note": ("清理影响说明", 320),
+        }
+        for col in cols:
+            self.tree.heading(col, text=headings[col][0],
+                              command=lambda c2=col: self._sort(c2))
+            self.tree.column(col, width=headings[col][1], anchor="w", stretch=False)
+        self.tree.tag_configure("sel", background=C["SEL_BG"])
+        attach_scrollbars(self.tree, sf, horizontal=True)
+        enable_tree_column_resize(self.tree)
+        attach_tree_tooltip(self.tree, self)
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.bind("<Button-3>", lambda e: self._on_right_click(e, self.tree, self.by_key))
+
+        # 底部：详情 + 备份区（左，随窗口缩放） + 快速选择与清理（右，固定最小宽度不被遮挡）
+        bot = tk.Frame(outer, bg=C["BG"])
+        self._reg(bot, bg="BG")
+        self.bot = bot
+        bot.grid(row=6, column=0, sticky="nsew")
+        bot.columnconfigure(0, weight=1, minsize=300)
+        bot.columnconfigure(1, weight=0, minsize=225)
+        bot.rowconfigure(0, weight=1)
+        bot.grid_propagate(False)
+
+        left_col = tk.Frame(bot, bg=C["BG"])
+        self._reg(left_col, bg="BG")
+        left_col.grid(row=0, column=0, sticky="nsew")
+        left_col.columnconfigure(0, weight=1)
+        left_col.rowconfigure(0, weight=1, minsize=70)
+        left_col.rowconfigure(1, weight=1, minsize=110)
+        left_col.grid_propagate(False)
+
+        detail = tk.Frame(left_col, bg=C["SURFACE"], padx=12, pady=8)
+        self._reg(detail, bg="SURFACE")
+        detail.grid(row=0, column=0, sticky="nsew")
+        detail.columnconfigure(0, weight=1)
+        detail.rowconfigure(1, weight=1)
+        detail.grid_propagate(False)
+        ttk.Label(detail, text="选中项详情（右键任意路径可打开文件夹，悬停中文解释可看全文）",
+                  style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        self.detail_text = tk.Text(detail, bg=C["SURFACE"], fg=C["FG"], relief="flat", height=4,
+                                   font=("Microsoft YaHei UI", 9), wrap="word",
+                                   highlightthickness=0, state="disabled")
+        self._reg(self.detail_text, bg="SURFACE", fg="FG")
+        self.detail_text.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
+
+        # 左下角备份区：列出每次清理生成的备份，支持查看/恢复/删除
+        bk = tk.Frame(left_col, bg=C["SURFACE"], padx=12, pady=8)
+        self._reg(bk, bg="SURFACE")
+        bk.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        bk.columnconfigure(0, weight=1)
+        bk.rowconfigure(1, weight=1)
+        bk.grid_propagate(False)
+        bk_hdr = tk.Frame(bk, bg=C["SURFACE"])
+        self._reg(bk_hdr, bg="SURFACE")
+        bk_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(bk_hdr, text="🗄 备份区（可查看 / 恢复 / 删除某次清理的备份）",
+                  style="Card.TLabel").pack(side="left")
+        self.backup_status = ttk.Label(bk_hdr, text="", style="CardMuted.TLabel")
+        self.backup_status.pack(side="left", padx=(12, 0))
+        self._btn(bk_hdr, "刷新", self._refresh_backups, width=6).pack(side="right")
+
+        bk_body = tk.Frame(bk, bg=C["SURFACE"])
+        self._reg(bk_body, bg="SURFACE")
+        bk_body.grid(row=1, column=0, sticky="nsew")
+        bk_body.columnconfigure(0, weight=1)
+        bk_body.rowconfigure(0, weight=1)
+        bk_body.grid_propagate(False)
+        bsf = tk.Frame(bk_body, bg=C["SURFACE"])
+        self._reg(bsf, bg="SURFACE")
+        bsf.grid(row=0, column=0, sticky="nsew")
+        bsf.columnconfigure(1, weight=1)
+        bsf.rowconfigure(0, weight=1)
+        bsf.grid_propagate(False)
+        self.backup_tree = ttk.Treeview(bsf, height=4,
+                                        columns=("time", "count", "size", "path"),
+                                        show="headings", selectmode="browse")
+        for col, text, width in (("time", "备份时间", 160), ("count", "项数", 70),
+                                 ("size", "备份大小", 100), ("path", "备份目录", 520)):
+            self.backup_tree.heading(col, text=text)
+            self.backup_tree.column(col, width=width, anchor="w", stretch=False)
+        attach_scrollbars(self.backup_tree, bsf, horizontal=True)
+        enable_tree_column_resize(self.backup_tree)
+        attach_tree_tooltip(self.backup_tree, self)
+        bk_btns = tk.Frame(bk_body, bg=C["SURFACE"])
+        self._reg(bk_btns, bg="SURFACE")
+        bk_btns.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+        self._btn(bk_btns, "查看内容", self._view_backup, width=8, padx=8).pack(pady=(0, 4))
+        self._btn(bk_btns, "恢复此次", self._restore_backup,
+                  bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True, width=8, padx=8).pack(pady=(0, 4))
+        self._btn(bk_btns, "删除此次", self._delete_backup,
+                  bg="RED", fg="WHITE", width=8, padx=8).pack()
+
+        actions = tk.Frame(bot, bg=C["SURFACE"], padx=10, pady=8)
+        self._reg(actions, bg="SURFACE")
+        self.actions = actions
+        actions.grid(row=0, column=1, sticky="nsew")
+        actions.columnconfigure(0, weight=1)
+        actions.grid_propagate(False)
+        ttk.Label(actions, text="快速选择", style="Card.TLabel").pack(anchor="w")
+        row1 = tk.Frame(actions, bg=C["SURFACE"])
+        self._reg(row1, bg="SURFACE")
+        self.row1 = row1
+        row1.pack(fill="x", pady=(6, 4))
+        row2 = tk.Frame(actions, bg=C["SURFACE"])
+        self._reg(row2, bg="SURFACE")
+        self.row2 = row2
+        row2.pack(fill="x", pady=(0, 6))
+        for key, text, row in [
+            ("all", "全选", row1), ("safe", "仅安全缓存", row1),
+            ("safe_low", "安全+日志", row1), ("medium", "仅需谨慎", row2),
+            ("none", "取消全选", row2),
+        ]:
+            b = self._btn(row, text, lambda k=key: self._quick_select(k),
+                          width=8, padx=7, pady=6)
+            b.configure(highlightthickness=1, highlightbackground=C["SURFACE"])
+            self._reg(b, highlightbackground="SURFACE")
+            b.pack(side="left", padx=(0, 4))
+            self.preset_btns[key] = b
+        self.sel_label = ttk.Label(actions, text="已选 0 项 · 0 B", style="CardMuted.TLabel")
+        self.sel_label.pack(anchor="w", pady=(2, 6))
+        self.clean_btn = self._btn(actions, "一键清理所选", self._start_clean,
+                                   bg="RED", fg="WHITE", bold=True)
+        self.clean_btn.pack(fill="x")
+        ttk.Label(actions, text="清理前强制备份 + 送入回收站，可在左下角备份区还原",
+                  style="CardMuted.TLabel").pack(anchor="w", pady=(6, 0))
+        self._refresh_backups()
+
+    # --------------------------- 扫描 --------------------------- #
+    def _set_all_targets(self, val):
+        for v in self.target_vars.values():
+            v.set(val)
+
+    def _start_scan(self):
+        if self.scanning or self.cleaning:
+            return
+        chosen = [t for t in TARGETS if self.target_vars[t["id"]].get()]
+        if not chosen:
+            messagebox.showwarning("未选择目标", "请至少勾选一个智能体扫描目标。", parent=self.root)
+            return
+        self.scanning = True
+        self.scan_btn.configure(state="disabled", text="扫描中...")
+        self.clean_btn.configure(state="disabled")
+        self._clear_tree()
+        self.items = []
+        self.by_key = {}
+        self.prog["value"] = 0
+        self.status.configure(text="正在只读扫描，不会修改任何文件...")
+        self.running_procs = get_running_targets()
+        threading.Thread(target=self._scan_worker, args=(chosen,), daemon=True).start()
+
+    def _scan_worker(self, chosen):
+        found = []
+        total_roots = sum(len(t["roots"]) for t in chosen)
+        done_roots = 0
+        for t in chosen:
+            for pattern, depth in t["roots"]:
+                root = expand_path(pattern)
+                done_roots += 1
+                self.q.put(("progress", int(done_roots / total_roots * 55),
+                            f"扫描 {t['name']}：{root}"))
+                if not os.path.isdir(root):
+                    continue
+                self._walk(root, root, t, 0, depth, found)
+        self.q.put(("scan_done", found, dict(self.running_procs)))
+
+    def _walk(self, cur, root, target, level, max_depth, found):
+        if len(found) >= MAX_ENTRIES_PER_SCAN:
+            return
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        for e in entries:
+            if len(found) >= MAX_ENTRIES_PER_SCAN:
+                return
+            name = e.name
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+                st = e.stat(follow_symlinks=False)
+                path = e.path
+            except OSError:
+                continue
+            cat, impact, reason = classify(path, name, is_dir, [])
+            size = file_count = 0
+            mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+            preview = ""
+            if is_dir:
+                # 受保护目录不递归展开统计，避免扫描耗时；仍统计自身占用展示给用户
+                size, file_count = dir_stats(path, max_files=6000)
+                try:
+                    kids = sorted(os.listdir(path))[:8]
+                    preview = "、".join(kids) + ("…" if len(kids) == 8 else "")
+                except OSError:
+                    pass
+            else:
+                size, file_count = st.st_size, 1
+            item = Item(key=path.casefold(), target_id=target["id"],
+                        target_name=target["name"], path=path, name=name,
+                        is_dir=is_dir, category=cat, impact=impact, reason=reason,
+                        size=size, file_count=file_count, mtime=mtime,
+                        preview=preview)
+            found.append(item)
+            # 命中可清理规则的目录直接作为整体条目展示（其大小已含全部子文件）；
+            # 仅对「禁止整体删除但需展开」的容器目录继续深入，避免列表冗余与误删
+            can_expand = (impact == "protected") and should_expand_dir(path)
+            if is_dir and can_expand and level + 1 < max_depth:
+                self._walk(path, root, target, level + 1, max_depth, found)
+
+    def _clear_tree(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+
+    def _on_scan_done(self, found, running):
+        # 过滤掉 0 字节空项，避免噪音；保留所有有内容的条目
+        self.items = [it for it in found if it.size > 0 or it.is_dir]
+        # 去重（同一路径可能被多个目标定义命中；产物目录优先归属「智能体产物目录」）
+        self.items.sort(key=lambda x: (x.target_id != "artifacts",))
+        seen = set()
+        uniq = []
+        for it in self.items:
+            if it.key in seen:
+                continue
+            seen.add(it.key)
+            uniq.append(it)
+        self.items = uniq
+        self.by_key = {it.key: it for it in self.items}
+        self.items.sort(key=lambda x: (-{"protected": 0, "medium": 1, "low": 2, "safe": 3}[x.impact], -x.size))
+        self._refresh_tree()
+        self._update_summary()
+        self._quick_select("safe")
+        self._show_running_warning(running)
+        self.scanning = False
+        self.scan_btn.configure(state="normal", text="重新扫描")
+        self.clean_btn.configure(state="normal")
+        self.prog["value"] = 100
+        self.status.configure(text=f"扫描完成：共 {len(self.items)} 项（只读扫描，未改动文件）")
+
+    def _app_label(self, it):
+        t = next((x for x in TARGETS if x["id"] == it.target_id), None)
+        if t:
+            return f"{t['icon'][0]} {it.target_name}"
+        return it.target_name
+
+    def _refresh_tree(self):
+        self._clear_tree()
+        for it in self.items:
+            mark = "☑" if (it.selected and it.impact != "protected") else ("🔒" if it.impact == "protected" else "☐")
+            imp = IMPACT_META[it.impact][0]
+            tags = (it.impact, "sel") if (it.selected and it.impact != "protected") else (it.impact,)
+            self.tree.insert("", "end", iid=it.key, tags=tags,
+                             values=(mark, self._app_label(it), it.path, it.category,
+                                     format_size(it.size), imp, it.reason))
+        self._update_sel_label()
+        self._highlight_preset_buttons()
+
+    def _sort(self, col):
+        if not self.items:
+            return
+        keys = {"size": lambda x: x.size, "impact": lambda x: x.impact,
+                "app": lambda x: x.target_name, "type": lambda x: x.category,
+                "path": lambda x: x.path, "sel": lambda x: x.selected,
+                "note": lambda x: x.reason}
+        self.items.sort(key=keys.get(col, lambda x: x.path), reverse=(col == "size"))
+        self._refresh_tree()
+
+    def _on_tree_click(self, event):
+        if self.tree.identify_column(event.x) != "#1":
+            return
+        row = self.tree.identify_row(event.y)
+        if not row or row not in self.by_key:
+            return
+        it = self.by_key[row]
+        if it.impact == "protected":
+            messagebox.showinfo("受保护项目", f"该项为「{it.category}」，禁止清理。\n\n原因：{it.reason}",
+                                parent=self.root)
+            return "break"
+        it.selected = not it.selected
+        self._refresh_tree()
+        return "break"
+
+    # -------- 右键菜单 / 路径操作 -------- #
+    def _on_right_click(self, event, tree, by_key, on_toggle=None):
+        row = tree.identify_row(event.y)
+        if not row or row not in by_key:
+            return
+        tree.selection_set(row)
+        it = by_key[row]
+        C = self.C
+        m = tk.Menu(self.root, tearoff=0, bg=C["SURFACE"], fg=C["FG"],
+                    activebackground=C["ACTIVE_BG"], activeforeground=C["FG"],
+                    bd=1, relief="flat", font=("Microsoft YaHei UI", 9))
+        m.add_command(label="📂  打开所在文件夹", command=lambda p=it.path: self._open_path(p))
+        m.add_command(label="📋  复制完整路径", command=lambda p=it.path: self._copy_path(p))
+        if it.impact != "protected" and on_toggle:
+            m.add_separator()
+            m.add_command(label=("☑  取消勾选" if it.selected else "☐  勾选此项"),
+                          command=lambda x=it: on_toggle(x))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def _open_path(self, path):
+        try:
+            if os.path.isdir(path):
+                os.startfile(path)
+            elif os.path.isfile(path):
+                subprocess.Popen(["explorer", "/select,", path])
+            else:
+                messagebox.showwarning("路径不存在", f"该路径已不存在：\n{path}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("打开失败", f"无法打开路径：\n{path}\n\n{e}", parent=self.root)
+
+    def _copy_path(self, path):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(path)
+        self.root.update()
+
+    def _highlight_preset_buttons(self):
+        cur = {it.impact for it in self.items if it.selected and it.impact != "protected"}
+        C = self.C
+        for key, b in self.preset_btns.items():
+            try:
+                active = (cur == PRESETS[key])
+                b.configure(bg=C["ACTIVE_BG"] if active else C["SURFACE2"],
+                            fg=C["ACCENT"] if active else C["FG"],
+                            highlightbackground=C["ACCENT"] if active else C["SURFACE"])
+            except tk.TclError:
+                pass
+
+    def _open_detail(self, title, impacts, allow_clean=True, target_id=None):
+        return DetailWindow(self, title, impacts, allow_clean, target_id)
+
+    def _sync_from_detail(self):
+        self._refresh_tree()
+
+    def _on_tree_select(self, _event):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.by_key:
+            return
+        it = self.by_key[sel[0]]
+        lvl, color, _ = IMPACT_META[it.impact]
+        txt = self.detail_text
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+        txt.insert("end", "路径：", ("muted",))
+        txt.insert("end", it.path + "\n")
+        txt.insert("end", "所属智能体：", ("muted",))
+        txt.insert("end", f"{it.target_name}    ")
+        txt.insert("end", "占用：", ("muted",))
+        txt.insert("end", f"{format_size(it.size)}（{it.file_count} 个文件）    ")
+        txt.insert("end", "修改时间：", ("muted",))
+        txt.insert("end", it.mtime + "\n")
+        txt.insert("end", "占用类型：", ("muted",))
+        txt.insert("end", f"{it.category}    ")
+        txt.insert("end", "影响程度：", ("muted",))
+        txt.insert("end", lvl + "\n", (it.impact if it.impact != "safe" else "green",))
+        txt.insert("end", "对运行的影响：", ("muted",))
+        txt.insert("end", it.reason + "\n")
+        if it.preview:
+            txt.insert("end", "目录内容示例：", ("muted",))
+            txt.insert("end", it.preview + "\n")
+        txt.configure(state="disabled")
+
+    def _quick_select(self, preset_key):
+        allowed = PRESETS[preset_key]
+        for it in self.items:
+            it.selected = (it.impact in allowed)
+        self._refresh_tree()
+
+    def _update_sel_label(self):
+        n = sum(1 for it in self.items if it.selected and it.impact != "protected")
+        sz = sum(it.size for it in self.items if it.selected and it.impact != "protected")
+        self.sel_label.configure(text=f"已选 {n} 项 · {format_size(sz)}")
+
+    def _update_summary(self):
+        total = sum(it.size for it in self.items)
+        clean = sum(it.size for it in self.items if it.impact in ("safe", "low"))
+        artifacts = sum(it.size for it in self.items if it.target_id == "artifacts")
+        caution = sum(it.size for it in self.items if it.impact == "medium")
+        prot = sum(it.size for it in self.items if it.impact == "protected")
+        self.sum_labels["total"].configure(text=format_size(total))
+        self.sum_labels["cleanable"].configure(text=format_size(clean))
+        self.sum_labels["artifacts"].configure(text=format_size(artifacts))
+        self.sum_labels["caution"].configure(text=format_size(caution))
+        self.sum_labels["protected"].configure(text=format_size(prot))
+
+    def _show_running_warning(self, running):
+        names = []
+        for tid, procs in running.items():
+            t = next((x for x in TARGETS if x["id"] == tid), None)
+            if t:
+                names.append(f"{t['name']}({', '.join(procs)})")
+        if names:
+            self.warn_frame.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+            self.warn_label.configure(
+                text="⚠ 检测到以下程序正在运行：" + "、".join(names) +
+                "。运行时清理缓存可能被占用或立即重建，建议先退出对应程序再清理；"
+                "被占用的条目会自动跳过，不会影响程序运行。")
+        else:
+            self.warn_frame.grid_forget()
+
+    # --------------------------- 备份区 --------------------------- #
+    @staticmethod
+    def _backup_root():
+        return os.path.join(os.path.expanduser("~"), "AgentCacheCleaner_Backup")
+
+    @staticmethod
+    def _load_manifest(session_dir):
+        if not os.path.isdir(session_dir):
+            return []
+        p = os.path.join(session_dir, "manifest.json")
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("items"), list):
+                    return data["items"]
+            except Exception:
+                pass
+        # 兼容无清单的旧备份：按文件逐条反推原路径
+        out = []
+        for tid in os.listdir(session_dir):
+            tdir = os.path.join(session_dir, tid)
+            if not os.path.isdir(tdir):
+                continue
+            for drive in os.listdir(tdir):
+                ddir = os.path.join(tdir, drive)
+                if not os.path.isdir(ddir):
+                    continue
+                stack = [ddir]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        entries = list(os.scandir(cur))
+                    except OSError:
+                        continue
+                    for e in entries:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            else:
+                                rel = os.path.relpath(e.path, ddir)
+                                out.append({"path": drive + "\\" + rel, "target_id": tid,
+                                            "target_name": tid, "category": "备份文件",
+                                            "backup_rel": os.path.relpath(e.path, session_dir),
+                                            "is_dir": False, "size": e.stat().st_size})
+                        except OSError:
+                            continue
+        return out
+
+    def _refresh_backups(self):
+        try:
+            for iid in self.backup_tree.get_children():
+                self.backup_tree.delete(iid)
+        except tk.TclError:
+            return
+        root = self._backup_root()
+        sessions = []
+        if os.path.isdir(root):
+            for e in os.scandir(root):
+                if not e.is_dir():
+                    continue
+                n = e.name
+                if len(n) == 15 and n[8] == "_" and n[:8].isdigit() and n[9:].isdigit():
+                    items = self._load_manifest(e.path)
+                    total = sum(int(r.get("size", 0)) for r in items)
+                    sessions.append((n, len(items), total, e.path))
+        sessions.sort(reverse=True)
+        for name, count, size, path in sessions:
+            self.backup_tree.insert("", "end", iid=name,
+                                    values=(name[:4] + "-" + name[4:6] + "-" + name[6:8] + " " +
+                                            name[9:11] + ":" + name[11:13] + ":" + name[13:15],
+                                            str(count), format_size(size), path))
+        self.backup_status.configure(
+            text=f"共 {len(sessions)} 次备份" + (f" · {format_size(sum(s[2] for s in sessions))}" if sessions else ""))
+
+    def _selected_backup_session(self):
+        sel = self.backup_tree.selection()
+        if not sel:
+            messagebox.showinfo("未选择备份", "请先在备份区选择一次备份记录。", parent=self.root)
+            return None
+        path = os.path.join(self._backup_root(), sel[0])
+        return path if os.path.isdir(path) else None
+
+    def _view_backup(self):
+        session = self._selected_backup_session()
+        if session:
+            BackupDetailWindow(self, session)
+
+    def _restore_backup(self, session_dir=None, records=None):
+        if self.cleaning or self.scanning:
+            return
+        if session_dir is None:
+            session_dir = self._selected_backup_session()
+            if not session_dir:
+                return
+        if records is None:
+            records = self._load_manifest(session_dir)
+        if not records:
+            messagebox.showinfo("无可恢复内容", "该备份中没有可恢复的项目。", parent=self.root)
+            return
+        size = sum(int(r.get("size", 0)) for r in records)
+        if not messagebox.askyesno(
+            "确认恢复备份",
+            "⚠️ 恢复操作会将备份内容写回原来的路径。\n\n"
+            f"备份批次：{os.path.basename(session_dir)}\n"
+            f"恢复项目：{len(records)} 项，约 {format_size(size)}\n"
+            "安全策略：若原位置已存在同名文件/目录，将跳过而不覆盖；\n"
+            "          仅恢复到已登记的智能体目录范围内，遇错立即停止。\n\n"
+            "确认开始恢复吗？", parent=self.root):
+            return
+        self.status.configure(text=f"正在恢复 {os.path.basename(session_dir)} 的备份...")
+        threading.Thread(target=self._restore_worker,
+                         args=(session_dir, list(records)), daemon=True).start()
+
+    def _restore_worker(self, session_dir, records):
+        ok, skipped, fails = [], [], []
+        try:
+            for start in range(0, len(records), BATCH_SIZE):
+                batch = records[start:start + BATCH_SIZE]
+                for idx, rec in enumerate(batch, 1):
+                    orig = rec.get("path", "")
+                    bak = os.path.join(session_dir, rec.get("backup_rel", ""))
+                    self.q.put(("backup_msg", f"恢复 ({start + idx}/{len(records)}) {os.path.basename(orig)}"))
+                    try:
+                        folded = os.path.normcase(os.path.abspath(orig)).casefold()
+                        if folded in NEVER_DELETE_SET or not any(is_within(folded, r) for r in TARGET_ROOT_SET):
+                            fails.append((orig, "原路径不在允许恢复范围内"))
+                            continue
+                        if not os.path.exists(bak):
+                            fails.append((orig, "备份内容不存在"))
+                            continue
+                        if os.path.lexists(orig):
+                            skipped.append((orig, "原位置已存在，未覆盖"))
+                            continue
+                        os.makedirs(os.path.dirname(orig), exist_ok=True)
+                        if rec.get("is_dir"):
+                            shutil.copytree(bak, orig, symlinks=False)
+                        else:
+                            shutil.copy2(bak, orig)
+                        if os.path.exists(orig):
+                            ok.append(orig)
+                        else:
+                            fails.append((orig, "恢复后校验失败"))
+                    except Exception as e:
+                        fails.append((orig, str(e)))
+                if any(f[0] in {r.get("path", "") for r in batch} for f in fails):
+                    break
+        finally:
+            log_dir = self._backup_root()
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                lp = os.path.join(log_dir, f"恢复日志_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+                with open(lp, "w", encoding="utf-8") as f:
+                    f.write(f"备份恢复日志 {datetime.datetime.now()}\n批次：{session_dir}\n")
+                    f.write(f"成功 {len(ok)} / 跳过 {len(skipped)} / 失败 {len(fails)}\n\n=== 成功 ===\n")
+                    for p in ok:
+                        f.write(p + "\n")
+                    if skipped:
+                        f.write("\n=== 跳过 ===\n")
+                        for p, msg in skipped:
+                            f.write(f"{p}\t{msg}\n")
+                    if fails:
+                        f.write("\n=== 失败 ===\n")
+                        for p, msg in fails:
+                            f.write(f"{p}\t{msg}\n")
+            except OSError:
+                lp = ""
+            self.q.put(("backup_done", ok, skipped, fails, os.path.basename(session_dir), lp))
+
+    def _on_backup_done(self, ok, skipped, fails, session_name, log_path):
+        self.status.configure(text=f"恢复完成：成功 {len(ok)} 项，跳过 {len(skipped)} 项，失败 {len(fails)} 项")
+        msg = (f"备份「{session_name}」恢复完成。\n\n"
+               f"成功恢复：{len(ok)} 项\n跳过（原位置已存在）：{len(skipped)} 项\n失败：{len(fails)} 项\n"
+               + ("\n批次中出现失败，已按安全策略停止后续批次。\n" if fails else "")
+               + (f"\n详细日志：{log_path}" if log_path else ""))
+        messagebox.showinfo("恢复结果", msg, parent=self.root)
+        self._refresh_backups()
+        if not self.scanning and not self.cleaning:
+            self._start_scan()
+
+    def _delete_backup(self):
+        session = self._selected_backup_session()
+        if not session:
+            return
+        items = self._load_manifest(session)
+        size = sum(int(r.get("size", 0)) for r in items)
+        if not messagebox.askyesno(
+            "⚠️ 删除备份确认",
+            "⚠️ 此操作非常危险，可能导致不可逆的数据丢失！\n\n"
+            f"将删除备份批次：{os.path.basename(session)}\n"
+            f"包含 {len(items)} 项，约 {format_size(size)}\n"
+            f"完整路径：{session}\n\n"
+            "删除后该次清理的内容将无法通过本工具恢复。\n"
+            "（备份目录会移入 Windows 回收站，仍可从回收站找回）\n\n"
+            "确认删除吗？", parent=self.root):
+            return
+        ok, msg = send_to_recycle_bin(session)
+        if ok:
+            messagebox.showinfo("已删除备份", f"备份批次已移入回收站：\n{session}", parent=self.root)
+        else:
+            messagebox.showerror("删除失败", f"未能删除：\n{session}\n\n{msg}", parent=self.root)
+        self._refresh_backups()
+
+    # --------------------------- 清理 --------------------------- #
+    def _start_clean(self, chosen_override=None):
+        if self.cleaning or self.scanning:
+            return
+        chosen = list(chosen_override) if chosen_override is not None else [it for it in self.items if it.selected]
+        if not chosen:
+            messagebox.showinfo("未选择内容", "请先勾选要清理的缓存项。", parent=self.root)
+            return
+        bad = [it for it in chosen if it.impact == "protected"]
+        if bad:
+            messagebox.showerror("存在受保护项", f"已选中 {len(bad)} 个受保护项，已阻止清理。", parent=self.root)
+            return
+        # 二次安全校验
+        for it in chosen:
+            p = os.path.normcase(os.path.abspath(it.path)).casefold()
+            if p in NEVER_DELETE_SET or not any(is_within(p, r) for r in TARGET_ROOT_SET):
+                messagebox.showerror("安全拦截", f"路径不在允许的清理范围内，已阻止：\n{it.path}",
+                                     parent=self.root)
+                return
+            if is_reparse(it.path):
+                messagebox.showerror("安全拦截", f"检测到链接/联接点，已阻止：\n{it.path}",
+                                     parent=self.root)
+                return
+
+        total_size = sum(it.size for it in chosen)
+        # 第 1 步：带左右双侧滚动条的清理确认窗口，列出全部受影响路径与备份选项
+        dlg1 = CleanConfirmDialog(self, 1, chosen)
+        if not dlg1.result:
+            return
+        do_backup = dlg1.do_backup
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_root = os.path.join(os.path.expanduser("~"), "AgentCacheCleaner_Backup", stamp)
+        if do_backup:
+            free = shutil.disk_usage(os.path.splitdrive(backup_root)[0] + "\\").free
+            if free < total_size * 1.05:
+                messagebox.showerror("磁盘空间不足",
+                                     f"备份需要约 {format_size(total_size)}，当前可用 {format_size(free)}。\n"
+                                     "已取消清理，请先释放空间或选择跳过备份。", parent=self.root)
+                return
+
+        # 第 2 步：最终确认窗口（同样带左右双侧滚动条）
+        dlg2 = CleanConfirmDialog(self, 2, chosen, backup_root=backup_root, do_backup=do_backup)
+        if not dlg2.result:
+            return
+
+        self.cleaning = True
+        self.clean_btn.configure(state="disabled", text="清理中...")
+        self.scan_btn.configure(state="disabled")
+        self.prog["value"] = 0
+        self.status.configure(text="清理进行中，请勿关闭程序...")
+        threading.Thread(target=self._clean_worker, args=(chosen, do_backup, backup_root),
+                         daemon=True).start()
+
+    def _clean_worker(self, chosen, do_backup, backup_root):
+        ok_list, fail_list = [], []
+        manifest = []
+        try:
+            # 阶段 1：备份并记录清单（用于左下角备份区精确还原）
+            for idx, it in enumerate(chosen, 1):
+                if do_backup:
+                    self.q.put(("progress", int(idx / len(chosen) * 45), f"备份 {it.name}"))
+                    ok, dst, msg = backup_item(it.path, backup_root, it.target_id)
+                    if not ok:
+                        fail_list.append((it, "备份失败：" + msg))
+                        self._write_manifest(backup_root, manifest)
+                        self.q.put(("clean_done", ok_list, fail_list, backup_root, True))
+                        return
+                    drive, _ = os.path.splitdrive(it.path)
+                    manifest.append({
+                        "path": it.path, "target_id": it.target_id,
+                        "target_name": it.target_name, "category": it.category,
+                        "backup_rel": os.path.relpath(dst, backup_root),
+                        "is_dir": it.is_dir, "size": it.size,
+                    })
+                else:
+                    self.q.put(("progress", int(idx / len(chosen) * 45), f"校验 {it.name}"))
+                    if not os.path.exists(it.path):
+                        fail_list.append((it, "条目已不存在"))
+                        self.q.put(("clean_done", ok_list, fail_list, backup_root, True))
+                        return
+            self._write_manifest(backup_root, manifest)
+            # 阶段 2：分批送入回收站（每批 <= 10，逐批校验，出错立即停止）
+            total = len(chosen)
+            for bstart in range(0, total, BATCH_SIZE):
+                batch = chosen[bstart:bstart + BATCH_SIZE]
+                for it in batch:
+                    pct = 45 + int((bstart + 1) / total * 55)
+                    self.q.put(("progress", min(pct, 99), f"清理 {it.name}"))
+                    ok, msg = send_to_recycle_bin(it.path)
+                    if ok:
+                        ok_list.append(it)
+                    else:
+                        fail_list.append((it, msg))
+                # 批次校验：任一条失败，立即停止
+                if any(f[0] in batch for f in fail_list):
+                    break
+        finally:
+            self.q.put(("clean_done", ok_list, fail_list, backup_root, do_backup))
+
+    @staticmethod
+    def _write_manifest(backup_root, manifest):
+        try:
+            os.makedirs(backup_root, exist_ok=True)
+            with open(os.path.join(backup_root, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": APP_VERSION,
+                           "created": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                           "items": manifest}, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _on_clean_done(self, ok_list, fail_list, backup_root, do_backup):
+        self.cleaning = False
+        self.clean_btn.configure(state="normal", text="一键清理所选")
+        self.scan_btn.configure(state="normal")
+        self.prog["value"] = 100
+        freed = sum(it.size for it in ok_list)
+        self.status.configure(text=f"清理结束：成功 {len(ok_list)} 项，释放 {format_size(freed)}，跳过/失败 {len(fail_list)} 项")
+
+        # 写操作日志
+        log_dir = os.path.join(os.path.expanduser("~"), "AgentCacheCleaner_Backup")
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, f"清理日志_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(f"{APP_TITLE} 清理日志 {datetime.datetime.now()}\n")
+                f.write(f"备份目录：{backup_root if do_backup else '（已跳过）'}\n")
+                f.write(f"成功 {len(ok_list)} 项，释放 {format_size(freed)}；失败/跳过 {len(fail_list)} 项\n\n")
+                f.write("=== 成功 ===\n")
+                for it in ok_list:
+                    f.write(f"{it.target_name}\t{it.category}\t{format_size(it.size)}\t{it.path}\n")
+                if fail_list:
+                    f.write("\n=== 失败/跳过 ===\n")
+                    for it, msg in fail_list:
+                        f.write(f"{it.path}\t{msg}\n")
+        except Exception:
+            log_path = ""
+
+        msg = (f"清理完成。\n\n成功：{len(ok_list)} 项，约 {format_size(freed)}\n"
+               f"失败/跳过：{len(fail_list)} 项\n"
+               + (f"备份位置：{backup_root}\n（确认各程序正常后可自行删除备份；清理项也可从回收站还原）\n"
+                  if do_backup else "未创建备份；清理项已从回收站移除途径，可在回收站还原。\n")
+               + ("\n批次中出现失败，已按安全策略立即停止后续批次。\n" if fail_list else "")
+               + (f"\n详细日志：{log_path}" if log_path else ""))
+        messagebox.showinfo("清理结果", msg, parent=self.root)
+        # 关闭明细窗口并重新扫描刷新列表
+        for w in list(self.detail_windows):
+            try:
+                w.close()
+            except tk.TclError:
+                pass
+        self._refresh_backups()
+        self._start_scan()
+
+    # --------------------------- 其他 --------------------------- #
+    def _export_report(self):
+        if not self.items:
+            messagebox.showinfo("无数据", "请先执行扫描。", parent=self.root)
+            return
+        p = filedialog.asksaveasfilename(
+            title="导出扫描报告", defaultextension=".csv",
+            initialfile=f"智能体缓存扫描_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            filetypes=[("CSV 文件", "*.csv")], parent=self.root)
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["所属智能体", "路径", "占用类型", "字节数", "可读大小",
+                            "文件数", "影响程度", "是否可清理", "对运行的影响", "修改时间"])
+                for it in self.items:
+                    w.writerow([it.target_name, it.path, it.category, it.size,
+                                format_size(it.size), it.file_count,
+                                IMPACT_META[it.impact][0],
+                                "否（受保护）" if it.impact == "protected" else "是",
+                                it.reason, it.mtime])
+            messagebox.showinfo("导出成功", f"报告已保存：\n{p}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e), parent=self.root)
+
+    def _show_rules(self):
+        C = self.C
+        w = tk.Toplevel(self.root)
+        w.title("扫描规则与安全保护说明")
+        w.geometry("720x460")
+        w.configure(bg=C["SURFACE"])
+        txt = tk.Text(w, bg=C["SURFACE"], fg=C["FG"], relief="flat", wrap="word",
+                      font=("Microsoft YaHei UI", 10), padx=16, pady=14)
+        self._reg(w, bg="SURFACE")
+        self._reg(txt, bg="SURFACE", fg="FG")
+        txt.pack(fill="both", expand=True)
+        content = rf"""{APP_TITLE} — 规则与安全说明
+
+一、影响程度分级
+  • 安全（绿色）：浏览器/渲染/磁盘缓存，程序会自动重建，不影响运行。
+  • 低（青色）：日志、崩溃转储、临时输出，不影响运行，仅丢失排障线索。
+  • 中（橙色）：更新包、安装缓存、临时会话状态，不影响核心功能，可能触发重新下载或丢失未保存的临时状态。
+  • 受保护（灰色/红色）：凭据、Cookie、配置、核心数据库、运行时、聊天记录、未知目录 —— 一律禁止勾选清理。
+
+二、识别原则（白名单）
+  只有明确命中缓存/日志/临时/更新包规则的条目才允许清理；其余任何未识别内容
+  默认受保护。应用根目录（如 .workbuddy-ai、.workbuddy、User Data 等）本身禁止清理。
+
+三、防误删机制
+  1. 扫描阶段完全只读，不修改、不移动、不删除任何文件。
+  2. 清理前弹窗列出受影响路径与风险，需两次确认。
+  3. 默认先完整备份到 %USERPROFILE%\\AgentCacheCleaner_Backup\\时间戳\\
+     备份失败立即中止；磁盘空间不足会拦截。
+  4. 通过 Windows 回收站删除（可还原），不做永久删除。
+  5. 每批最多 {BATCH_SIZE} 项，逐批校验，任一项失败立即停止后续批次。
+  6. 拒绝符号链接/联接点、拒绝盘符根目录、拒绝扫描根目录之外的路径。
+"""
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+        self._btn(w, "关闭", w.destroy, bg="SURFACE2").pack(pady=(0, 12))
+
+    def _poll(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                tag = msg[0]
+                if tag == "progress":
+                    self.prog["value"] = msg[1]
+                    self.status.configure(text=msg[2])
+                elif tag == "scan_done":
+                    self._on_scan_done(msg[1], msg[2])
+                elif tag == "clean_done":
+                    self._on_clean_done(msg[1], msg[2], msg[3], msg[4])
+                elif tag == "backup_msg":
+                    self.status.configure(text=msg[1])
+                elif tag == "backup_done":
+                    self._on_backup_done(msg[1], msg[2], msg[3], msg[4], msg[5])
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll)
+
+    def _on_close(self):
+        if self.scanning or self.cleaning:
+            if not messagebox.askokcancel("请等待", "扫描或清理正在进行中，确定退出吗？", parent=self.root):
+                return
+        self.root.destroy()
+
+
+class CleanConfirmDialog:
+    """清理确认窗口：左右双侧垂直滚动条展示完整受影响路径清单与风险分析。"""
+
+    def __init__(self, app, step, chosen, backup_root="", do_backup=True):
+        self.app = app
+        self.result = False
+        self.do_backup = do_backup
+        C = app.C
+
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title(f"清理前确认（第 {step} 步 / 共 2 步）")
+        w.geometry("1040x660")
+        w.minsize(780, 500)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        outer = tk.Frame(w, bg=C["BG"], padx=16, pady=12)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+
+        warn = tk.Frame(outer, bg=C["WARN_BG"], padx=12, pady=8)
+        app._reg(warn, bg="WARN_BG")
+        warn.pack(fill="x", pady=(0, 8))
+        wl = tk.Label(warn, bg=C["WARN_BG"], fg=C["RED"], anchor="w", justify="left",
+                      font=("Microsoft YaHei UI", 11, "bold"),
+                      text="⚠️ 此操作非常危险，可能导致不可逆的数据丢失！")
+        app._reg(wl, bg="WARN_BG", fg="RED")
+        wl.pack(fill="x")
+
+        total = sum(it.size for it in chosen)
+        by_impact = {}
+        by_cat = {}
+        for it in chosen:
+            by_impact[it.impact] = by_impact.get(it.impact, 0) + 1
+            by_cat[it.category] = by_cat.get(it.category, 0) + it.size
+        impact_txt = " / ".join(f"{IMPACT_META[k][0]} {v} 项" for k, v in by_impact.items())
+        cats = sorted(by_cat.items(), key=lambda x: -x[1])[:5]
+        cat_txt = "、".join(f"{k}({format_size(v)})" for k, v in cats)
+        summary = (f"共 {len(chosen)} 项 · 合计 {format_size(total)}    |    {impact_txt}\n"
+                   f"主要占用类型：{cat_txt}\n"
+                   "风险说明：安全/低影响项不影响运行，仅丢失缓存与日志；中影响项不影响核心功能，"
+                   "但可能触发重新下载或丢失临时会话状态。所有项目均送入「回收站」，可还原。")
+        sl = tk.Label(outer, bg=C["BG"], fg=C["FG"], justify="left", anchor="w",
+                      font=("Microsoft YaHei UI", 9), text=summary)
+        app._reg(sl, bg="BG", fg="FG")
+        sl.pack(fill="x", pady=(0, 8))
+
+        # 左右双侧垂直滚动条 + 底部水平滚动条：仅内容超出时显示，滑块可直接拖动
+        box = tk.Frame(outer, bg=C["SURFACE"], padx=2, pady=2)
+        app._reg(box, bg="SURFACE")
+        box.pack(fill="both", expand=True)
+        box.pack_propagate(False)
+        sf = tk.Frame(box, bg=C["SURFACE"])
+        app._reg(sf, bg="SURFACE")
+        sf.pack(fill="both", expand=True)
+        sf.columnconfigure(1, weight=1)
+        sf.rowconfigure(0, weight=1)
+        sf.pack_propagate(False)
+        txt = tk.Text(sf, bg=C["SURFACE2"], fg=C["FG"], relief="flat", wrap="none",
+                      font=("Consolas", 9), highlightthickness=0, padx=8, pady=6)
+        app._reg(txt, bg="SURFACE2", fg="FG")
+        attach_scrollbars(txt, sf, horizontal=True)
+        for tag, key in (("safe", "GREEN"), ("low", "CYAN"),
+                         ("medium", "ORANGE"), ("protected", "RED")):
+            txt.tag_configure(tag, foreground=C[key])
+        txt.configure(state="normal")
+        for it in chosen:
+            line = f"[{IMPACT_META[it.impact][0]:<4}] {format_size(it.size):>10s}  {it.category:<18}  {it.path}\n"
+            txt.insert("end", line, (it.impact,))
+        txt.configure(state="disabled")
+
+        bottom = tk.Frame(outer, bg=C["BG"])
+        app._reg(bottom, bg="BG")
+        bottom.pack(fill="x", pady=(10, 0))
+        if step == 1:
+            self.backup_var = tk.BooleanVar(value=True)
+            bc = tk.Checkbutton(bottom, text="先创建完整备份（强烈建议，额外占用约同等空间）",
+                                variable=self.backup_var, bg=C["SURFACE"], fg=C["FG"],
+                                activebackground=C["SURFACE"], activeforeground=C["FG"],
+                                selectcolor=C["SURFACE2"], relief="flat",
+                                font=("Microsoft YaHei UI", 9), anchor="w")
+            app._reg(bc, bg="SURFACE", fg="FG", activebackground="SURFACE",
+                     activeforeground="FG", selectcolor="SURFACE2")
+            bc.pack(side="left")
+            app._btn(bottom, "取消", self.cancel).pack(side="right", padx=(8, 0))
+            app._btn(bottom, "下一步（第 2 步）", self.confirm,
+                     bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="right")
+        else:
+            note = ("备份位置：" + backup_root + "\n" if do_backup
+                    else "⚠ 未创建备份，仅可通过 Windows 回收站还原！\n")
+            note += ("方式：移入回收站，每批最多 10 项逐批校验，出错立即停止。\n"
+                     + ("注意：检测到相关程序正在运行，部分缓存可能被占用而跳过。"
+                        if app.running_procs else ""))
+            nl = tk.Label(bottom, bg=C["BG"], fg=C["MUTED"], justify="left", anchor="w",
+                          font=("Microsoft YaHei UI", 9), text=note)
+            app._reg(nl, bg="BG", fg="MUTED")
+            nl.pack(side="left", fill="x", expand=True)
+            app._btn(bottom, "取消", self.cancel).pack(side="right", padx=(8, 0))
+            app._btn(bottom, "确认清理", self.confirm,
+                     bg="RED", fg="WHITE", bold=True).pack(side="right")
+
+        w.wait_window(w)
+
+    def confirm(self):
+        if hasattr(self, "backup_var"):
+            self.do_backup = self.backup_var.get()
+        self.result = True
+        self.w.destroy()
+
+    def cancel(self):
+        self.result = False
+        self.w.destroy()
+
+
+class DetailWindow:
+    """点击汇总卡片弹出的明细窗口，可直接勾选并清理该类内容。"""
+
+    def __init__(self, app, title, impacts, allow_clean=True, target_id=None):
+        self.app = app
+        self.title_text = title
+        self.impacts = set(impacts or [])
+        self.allow_clean = allow_clean
+        self.target_id = target_id
+        C = app.C
+
+        self.w = tk.Toplevel(app.root)
+        self.w.title(title)
+        self.w.geometry("1080x620")
+        self.w.minsize(840, 480)
+        self.w.configure(bg=C["BG"])
+        app._reg(self.w, bg="BG")
+        app.detail_windows.append(self)
+        self.w.protocol("WM_DELETE_WINDOW", self.close)
+
+        outer = tk.Frame(self.w, bg=C["BG"], padx=14, pady=12)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(outer, bg=C["BG"])
+        app._reg(hdr, bg="BG")
+        hdr.pack(fill="x", pady=(0, 8))
+        ttk.Label(hdr, text=title, style="Header.TLabel").pack(side="left")
+        app._btn(hdr, "关闭", self.close).pack(side="right")
+
+        self.info = ttk.Label(outer, text="", style="Muted.TLabel")
+        self.info.pack(anchor="w", pady=(0, 8))
+
+        tree_card = tk.Frame(outer, bg=C["SURFACE"], padx=8, pady=8)
+        app._reg(tree_card, bg="SURFACE")
+        tree_card.pack(fill="both", expand=True)
+        tree_card.pack_propagate(False)
+        sf = tk.Frame(tree_card, bg=C["SURFACE"])
+        app._reg(sf, bg="SURFACE")
+        sf.pack(fill="both", expand=True)
+        sf.columnconfigure(1, weight=1)
+        sf.rowconfigure(0, weight=1)
+        sf.pack_propagate(False)
+        cols = ("sel", "app", "path", "type", "size", "impact", "note")
+        self.tree = ttk.Treeview(sf, columns=cols, show="headings", selectmode="extended")
+        headings = {
+            "sel": ("选", 42), "app": ("所属智能体", 130), "path": ("路径（C 盘，可拖动表头调宽）", 760),
+            "type": ("占用类型", 130), "size": ("占用大小", 100),
+            "impact": ("影响程度", 85), "note": ("清理影响说明", 280),
+        }
+        for col in cols:
+            self.tree.heading(col, text=headings[col][0],
+                              command=lambda c2=col: self._sort(c2))
+            self.tree.column(col, width=headings[col][1], anchor="w", stretch=False)
+        self.tree.tag_configure("sel", background=C["SEL_BG"])
+        attach_scrollbars(self.tree, sf, horizontal=True)
+        enable_tree_column_resize(self.tree)
+        attach_tree_tooltip(self.tree, app)
+        self.by_key = {}
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Button-3>", lambda e: app._on_right_click(e, self.tree, self.by_key, self._toggle))
+
+        bot = tk.Frame(outer, bg=C["BG"])
+        app._reg(bot, bg="BG")
+        bot.pack(fill="x", pady=(10, 0))
+        app._btn(bot, "全选本类", lambda: self._select_all(True)).pack(side="left", padx=(0, 6))
+        app._btn(bot, "取消全选", lambda: self._select_all(False)).pack(side="left", padx=(0, 6))
+        app._btn(bot, "导出明细", self._export).pack(side="left")
+        self.clean_btn = app._btn(bot, "直接清理所选", self._clean, bg="RED", fg="WHITE", bold=True)
+        if self.allow_clean:
+            self.clean_btn.pack(side="right")
+        ttk.Label(bot, text="右键路径可打开文件夹 / 复制路径",
+                  style="Muted.TLabel").pack(side="right", padx=(0, 12))
+        self.refresh()
+
+    def items(self):
+        if self.target_id:
+            return [it for it in self.app.items if it.target_id == self.target_id]
+        return [it for it in self.app.items if it.impact in self.impacts]
+
+    def refresh(self):
+        try:
+            for iid in self.tree.get_children():
+                self.tree.delete(iid)
+        except tk.TclError:
+            return
+        items = self.items()
+        self.by_key = {it.key: it for it in items}
+        C = self.app.C
+        for tag, key in (("safe", "GREEN"), ("low", "CYAN"),
+                         ("medium", "ORANGE"), ("protected", "MUTED")):
+            self.tree.tag_configure(tag, foreground=C[key])
+        self.tree.tag_configure("sel", background=C["SEL_BG"])
+        for it in items:
+            mark = ("☑" if it.selected else "☐") if it.impact != "protected" else "🔒"
+            tags = (it.impact, "sel") if (it.selected and it.impact != "protected") else (it.impact,)
+            self.tree.insert("", "end", iid=it.key, tags=tags,
+                             values=(mark, self.app._app_label(it), it.path, it.category,
+                                     format_size(it.size), IMPACT_META[it.impact][0], it.reason))
+        n = len(items)
+        total = sum(it.size for it in items)
+        cn = sum(1 for it in items if it.selected and it.impact != "protected")
+        cs = sum(it.size for it in items if it.selected and it.impact != "protected")
+        self.info.configure(text=f"共 {n} 项 · 合计 {format_size(total)}    |    已选 {cn} 项 · {format_size(cs)}"
+                                 + ("" if self.allow_clean else "    |    受保护项目不可清理"))
+        if self.allow_clean:
+            self.clean_btn.configure(text=f"直接清理所选 ({cn} 项)")
+
+    def _sort(self, col):
+        items = self.items()
+        keys = {"size": lambda x: x.size, "impact": lambda x: x.impact,
+                "app": lambda x: x.target_name, "type": lambda x: x.category,
+                "path": lambda x: x.path, "sel": lambda x: x.selected,
+                "note": lambda x: x.reason}
+        items.sort(key=keys.get(col, lambda x: x.path), reverse=(col == "size"))
+        self._sorted_keys = [it.key for it in items]
+        self.refresh()
+        try:
+            for idx, iid in enumerate(self._sorted_keys):
+                self.tree.move(iid, "", idx)
+        except tk.TclError:
+            pass
+
+    def _toggle(self, it):
+        if it.impact == "protected":
+            messagebox.showinfo("受保护项目", f"该项为「{it.category}」，禁止清理。\n\n原因：{it.reason}",
+                                parent=self.w)
+            return
+        it.selected = not it.selected
+        self.refresh()
+        self.app._sync_from_detail()
+
+    def _on_click(self, event):
+        if self.tree.identify_column(event.x) != "#1":
+            return
+        row = self.tree.identify_row(event.y)
+        if row in self.by_key:
+            self._toggle(self.by_key[row])
+            return "break"
+
+    def _select_all(self, val):
+        for it in self.items():
+            if it.impact != "protected":
+                it.selected = val
+        self.refresh()
+        self.app._sync_from_detail()
+
+    def _export(self):
+        p = filedialog.asksaveasfilename(
+            title="导出明细", defaultextension=".csv",
+            initialfile=f"{self.title_text}_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            filetypes=[("CSV 文件", "*.csv")], parent=self.w)
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["所属智能体", "路径", "占用类型", "字节数", "可读大小",
+                            "文件数", "影响程度", "对运行的影响", "修改时间"])
+                for it in self.items():
+                    w.writerow([it.target_name, it.path, it.category, it.size,
+                                format_size(it.size), it.file_count,
+                                IMPACT_META[it.impact][0], it.reason, it.mtime])
+            messagebox.showinfo("导出成功", f"明细已保存：\n{p}", parent=self.w)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e), parent=self.w)
+
+    def _clean(self):
+        chosen = [it for it in self.items() if it.selected and it.impact != "protected"]
+        if not chosen:
+            messagebox.showinfo("未选择内容", "请先在本窗口勾选要清理的项目。", parent=self.w)
+            return
+        self.close()
+        self.app._start_clean(chosen)
+
+    def close(self):
+        if self in self.app.detail_windows:
+            self.app.detail_windows.remove(self)
+        self.w.destroy()
+
+
+class BackupDetailWindow:
+    """查看某次备份中包含的具体内容，并支持恢复全部或勾选恢复。"""
+
+    def __init__(self, app, session_dir):
+        self.app = app
+        self.session = session_dir
+        self.records = app._load_manifest(session_dir)
+        C = app.C
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title(f"备份内容 — {os.path.basename(session_dir)}")
+        w.geometry("1040x580")
+        w.minsize(800, 460)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.protocol("WM_DELETE_WINDOW", w.destroy)
+
+        outer = tk.Frame(w, bg=C["BG"], padx=14, pady=12)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        hdr = tk.Frame(outer, bg=C["BG"])
+        app._reg(hdr, bg="BG")
+        hdr.pack(fill="x", pady=(0, 6))
+        ttk.Label(hdr, text=f"备份批次：{os.path.basename(session_dir)}", style="Header.TLabel").pack(side="left")
+        app._btn(hdr, "关闭", w.destroy).pack(side="right")
+        total = sum(int(r.get("size", 0)) for r in self.records)
+        ttk.Label(outer, text=f"共 {len(self.records)} 项 · {format_size(total)}  |  "
+                              "恢复时若原位置已存在则跳过，不覆盖现有文件",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        card = tk.Frame(outer, bg=C["SURFACE"], padx=8, pady=8)
+        app._reg(card, bg="SURFACE")
+        card.pack(fill="both", expand=True)
+        card.pack_propagate(False)
+        cols = ("sel", "target", "path", "type", "size", "backup")
+        sf = tk.Frame(card, bg=C["SURFACE"])
+        app._reg(sf, bg="SURFACE")
+        sf.pack(fill="both", expand=True)
+        sf.columnconfigure(1, weight=1)
+        sf.rowconfigure(0, weight=1)
+        sf.pack_propagate(False)
+        self.tree = ttk.Treeview(sf, columns=cols, show="headings", selectmode="extended")
+        for col, text, width in (("sel", "选", 42), ("target", "所属智能体", 120),
+                                 ("path", "原路径（恢复位置，可拖动表头调宽）", 460),
+                                 ("type", "占用类型", 130), ("size", "大小", 95),
+                                 ("backup", "备份相对路径", 240)):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor="w", stretch=False)
+        attach_scrollbars(self.tree, sf, horizontal=True)
+        enable_tree_column_resize(self.tree)
+        attach_tree_tooltip(self.tree, app)
+        self.by_key = {}
+        for idx, rec in enumerate(self.records):
+            key = str(idx)
+            self.by_key[key] = rec
+            self.tree.insert("", "end", iid=key, values=(
+                "☑", rec.get("target_name", ""), rec.get("path", ""),
+                rec.get("category", ""), format_size(int(rec.get("size", 0))),
+                rec.get("backup_rel", "")))
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Button-3>", self._on_right_click)
+
+        bot = tk.Frame(outer, bg=C["BG"])
+        app._reg(bot, bg="BG")
+        bot.pack(fill="x", pady=(10, 0))
+        app._btn(bot, "全选", self._select_all).pack(side="left", padx=(0, 6))
+        app._btn(bot, "取消全选", lambda: self._select_all(False)).pack(side="left")
+        app._btn(bot, "恢复勾选内容", self._restore_selected,
+                 bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="right", padx=(6, 0))
+        app._btn(bot, "恢复全部", self._restore_all,
+                 bg="GREEN", fg="BTN_ACTIVE_FG", bold=True).pack(side="right")
+
+    def _on_click(self, e):
+        if self.tree.identify_column(e.x) != "#1":
+            return
+        row = self.tree.identify_row(e.y)
+        if row:
+            vals = list(self.tree.item(row, "values"))
+            vals[0] = "☐" if vals[0] == "☑" else "☑"
+            self.tree.item(row, values=vals)
+            return "break"
+
+    def _on_right_click(self, e):
+        row = self.tree.identify_row(e.y)
+        if not row or row not in self.by_key:
+            return
+        rec = self.by_key[row]
+        self.tree.selection_set(row)
+        C = self.app.C
+        m = tk.Menu(self.w, tearoff=0, bg=C["SURFACE"], fg=C["FG"],
+                    activebackground=C["ACTIVE_BG"], activeforeground=C["FG"])
+        m.add_command(label="📂 打开备份所在文件夹",
+                      command=lambda: self.app._open_path(
+                          os.path.dirname(os.path.join(self.session, rec.get("backup_rel", "")))))
+        m.add_command(label="📂 打开原位置文件夹",
+                      command=lambda: self.app._open_path(os.path.dirname(rec.get("path", ""))))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _select_all(self, val=True):
+        for row in self.tree.get_children():
+            vals = list(self.tree.item(row, "values"))
+            vals[0] = "☑" if val else "☐"
+            self.tree.item(row, values=vals)
+
+    def _chosen_records(self):
+        out = []
+        for row in self.tree.get_children():
+            if self.tree.item(row, "values")[0] == "☑" and row in self.by_key:
+                out.append(self.by_key[row])
+        return out
+
+    def _restore_selected(self):
+        recs = self._chosen_records()
+        if not recs:
+            messagebox.showinfo("未选择", "请先勾选要恢复的内容。", parent=self.w)
+            return
+        self.w.destroy()
+        self.app._restore_backup(self.session, recs)
+
+    def _restore_all(self):
+        self.w.destroy()
+        self.app._restore_backup(self.session, self.records)
+
+
+def main():
+    if os.name != "nt":
+        print("该程序仅支持 Windows")
+        return
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
