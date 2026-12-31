@@ -11,5 +11,5 @@
 
 ## 下载与更新
 
-- 在 [Releases](../../releases) 下载 `AgentCleaner-v2.8.exe`（单文件，无需安装）。
+- 在 [Releases](../../releases) 下载 `AgentCleaner-v2.8.1.exe`（单文件，无需安装）。
 - 程序内置检查更新，发现新版本会提示并可一键更新、跳转下载页面或跳过。

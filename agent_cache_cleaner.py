@@ -11,7 +11,8 @@
 2. 白名单式识别：只有明确判定为缓存/日志/临时/更新包的条目才允许清理，
    其余（凭据、配置、数据库、运行时、聊天记录、未知项）一律受保护、禁止勾选。
 3. 清理前强制备份（可选关闭但需二次确认），并送入 Windows 回收站（可还原），
-   每批最多 10 项，逐批校验，遇错立即停止。
+   每批最多 10 项，逐批校验；个别条目失败时跳过该条目并继续清理其余条目，
+   失败条目与原因分析会在清理结束后弹窗列出（可右键打开所在文件夹）。
 """
 
 import ctypes
@@ -38,8 +39,9 @@ except Exception:
     HAS_PIL = False
 
 APP_TITLE = "智能体清理助手"
-APP_VERSION = "2.8"
-UPDATE_API = "https://api.github.com/repos/ASlien/agent-cache-cleaner/releases/latest"
+APP_VERSION = "2.8.1"
+UPDATE_API = "https://api.github.com/repos/ASlien/agent-cleaner/releases/latest"
+UPDATE_PAGE = "https://github.com/ASlien/agent-cleaner/releases"
 UPDATE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_update.json")
 CLEAN_HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_history.json")
 MAX_HISTORY_RECORDS = 200
@@ -1077,8 +1079,7 @@ def fetch_latest_release(timeout=6):
         "tag": str(data.get("tag_name") or ""),
         "name": str(data.get("name") or ""),
         "body": str(data.get("body") or ""),
-        "url": str(data.get("html_url") or
-                   "https://github.com/ASlien/agent-cache-cleaner/releases"),
+        "url": str(data.get("html_url") or UPDATE_PAGE),
         "published": str(data.get("published_at") or "")[:10],
         "asset_url": str(asset.get("browser_download_url") or ""),
         "asset_name": str(asset.get("name") or ""),
@@ -1102,27 +1103,75 @@ def download_update(url, dest, progress_cb=None, timeout=90):
     return dest
 
 
+def verify_update_file(dest, expected_size=0):
+    """校验下载的新版本 exe：存在、大小合理且为有效 PE 文件，避免用坏文件覆盖原程序。"""
+    if not os.path.isfile(dest):
+        raise RuntimeError("下载的新版本文件不存在")
+    size = os.path.getsize(dest)
+    if size < 1024 * 1024:
+        raise RuntimeError(f"下载文件过小（{format_size(size)}），可能不是有效的程序文件")
+    if expected_size and size != int(expected_size):
+        raise RuntimeError(f"下载文件大小与发布信息不一致（期望 {format_size(int(expected_size))}，"
+                           f"实际 {format_size(size)}）")
+    with open(dest, "rb") as f:
+        head = f.read(2)
+    if head != b"MZ":
+        raise RuntimeError("下载文件不是有效的 Windows 可执行文件")
+    return size
+
+
 def launch_self_update(new_exe, target_exe, pid):
-    """写出 PowerShell 替换脚本：等待本进程退出 → 覆盖 exe → 重新启动。"""
-    script = os.path.join(os.path.dirname(new_exe), "apply_update.ps1")
+    """写出 PowerShell 替换脚本：等待本进程退出 → 重试覆盖 exe → 重新启动。
+
+    说明：PyInstaller onefile 程序退出时，外层引导进程可能稍晚才释放 exe 文件锁，
+    因此这里先轮询等待进程退出，再对 Copy-Item 做多次重试，并把过程写入
+    apply_update.log 便于排查；仅在覆盖成功后才删除下载的临时文件。
+    """
+    workdir = os.path.dirname(new_exe)
+    script = os.path.join(workdir, "apply_update.ps1")
+    log = os.path.join(workdir, "apply_update.log")
     ps = ("$waitPid = %d\r\n"
           "$src = '%s'\r\n"
           "$dst = '%s'\r\n"
-          "for ($i=0; $i -lt 60; $i++) {\r\n"
-          "  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\r\n"
-          "  Start-Sleep -Milliseconds 400\r\n"
+          "$log = '%s'\r\n"
+          "function Write-Log($m) {\r\n"
+          "  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}\r\n"
           "}\r\n"
-          "try {\r\n"
-          "  Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
-          "  Start-Process -FilePath $dst\r\n"
-          "} finally {\r\n"
+          "Write-Log ('waiting for pid ' + $waitPid)\r\n"
+          "for ($i=0; $i -lt 120; $i++) {\r\n"
+          "  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\r\n"
+          "  Start-Sleep -Milliseconds 500\r\n"
+          "}\r\n"
+          "Write-Log 'old process exited, copying'\r\n"
+          "$ok = $false\r\n"
+          "for ($i=0; $i -lt 60; $i++) {\r\n"
+          "  try {\r\n"
+          "    Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+          "    $ok = $true\r\n"
+          "    break\r\n"
+          "  } catch {\r\n"
+          "    Write-Log ('copy retry ' + $i + ': ' + $_.Exception.Message)\r\n"
+          "    Start-Sleep -Milliseconds 500\r\n"
+          "  }\r\n"
+          "}\r\n"
+          "if ($ok) {\r\n"
+          "  Write-Log 'copy ok, starting new version'\r\n"
+          "  try { Start-Process -FilePath $dst } catch { Write-Log ('start failed: ' + $_.Exception.Message) }\r\n"
           "  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
-          "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
-          "}\r\n") % (pid, new_exe.replace("'", "''"), target_exe.replace("'", "''"))
+          "} else {\r\n"
+          "  Write-Log 'copy FAILED'\r\n"
+          "}\r\n"
+          "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
+          ) % (pid, new_exe.replace("'", "''"), target_exe.replace("'", "''"),
+               log.replace("'", "''"))
     with open(script, "w", encoding="utf-8-sig") as f:
         f.write(ps)
+    ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                          "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(ps_exe):
+        ps_exe = "powershell.exe"
     subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
@@ -1182,6 +1231,46 @@ def send_to_recycle_bin(path):
     if os.path.exists(clean):
         return False, "文件仍存在（可能被占用或路径过长）"
     return True, "已移入回收站"
+
+
+def analyze_failure(reason, path=""):
+    """把底层失败信息翻译成用户可读的原因分析（含处理建议）。"""
+    raw = str(reason or "").strip()
+    low = raw.casefold()
+    code = None
+    m = re.search(r"返回码\s*(0x[0-9a-fA-F]+|\d+)", raw)
+    if m:
+        tok = m.group(1)
+        try:
+            code = int(tok, 16 if tok.lower().startswith("0x") else 10)
+        except ValueError:
+            code = None
+    if "拒绝删除盘符根目录" in raw:
+        return "路径异常：目标被识别为盘符根目录，已按安全策略拒绝清理"
+    if "备份失败" in raw:
+        detail = raw.split("备份失败：", 1)[-1].strip()
+        dl = detail.casefold()
+        if any(k in dl for k in ("no space", "空间不足", "errno 28")):
+            return "备份失败：磁盘空间不足，已跳过该条目（未删除），可释放空间后重试"
+        if any(k in dl for k in ("permission", "拒绝访问", "access is denied", "errno 13")):
+            return "备份失败：权限不足或文件被占用，已跳过该条目（未删除），可关闭相关程序或以管理员身份重试"
+        return f"备份失败：{detail or '未知原因'}（已跳过该条目，未删除）"
+    if "条目已不存在" in raw or code in (2, 3) or any(
+            k in low for k in ("filenotfound", "cannot find", "系统找不到")):
+        return "路径不存在：清理前校验时发现条目已消失（可能已被程序自身清理或移动）"
+    if "文件仍存在" in raw:
+        return "未能移入回收站：文件仍存在（可能被占用、只读或路径过长）"
+    if code in (32, 33) or any(k in low for k in ("sharing violation", "正在使用", "被占用", "in use")):
+        return "文件被占用：正被其他程序打开或写入（请关闭对应智能体 / 编辑器后重试）"
+    if code in (5, 120) or any(k in low for k in ("access is denied", "拒绝访问", "permission")):
+        return "权限不足：文件只读或受系统保护（可尝试以管理员身份运行后重试）"
+    if code == 124:
+        return "共享冲突：其他程序正在访问该路径（请关闭相关程序后重试）"
+    if code in (123, 206) or any(k in low for k in ("路径过长", "too long", "filename")):
+        return "路径过长或包含非法字符，Windows 无法将其移入回收站"
+    if code is not None:
+        return f"回收站操作失败（系统返回码 {code}）：可能被占用、权限不足或文件受保护"
+    return raw or "未知原因"
 
 
 def backup_item(src, backup_root, target_id):
@@ -2228,6 +2317,10 @@ class App:
             "items": [{"path": it.path, "name": it.name, "target_name": it.target_name,
                        "category": it.category, "size": it.size, "impact": it.impact}
                       for it in ok_list],
+            "failed_items": [{"path": it.path, "name": it.name, "target_name": it.target_name,
+                              "category": it.category, "size": it.size,
+                              "reason": analyze_failure(msg, it.path)}
+                             for it, msg in fail_list],
         })
         save_clean_history(self.history)
         self._update_history_btn()
@@ -2497,6 +2590,7 @@ class App:
     def _clean_worker(self, chosen, do_backup, backup_root):
         ok_list, fail_list = [], []
         manifest = []
+        to_delete = []
         try:
             # 阶段 1：备份并记录清单（用于左下角备份区精确还原）
             for idx, it in enumerate(chosen, 1):
@@ -2504,10 +2598,9 @@ class App:
                     self.q.put(("progress", int(idx / len(chosen) * 45), f"备份 {it.name}"))
                     ok, dst, msg = backup_item(it.path, backup_root, it.target_id)
                     if not ok:
+                        # 备份失败：跳过该条目（不删除）并继续处理其余条目
                         fail_list.append((it, "备份失败：" + msg))
-                        self._write_manifest(backup_root, manifest)
-                        self.q.put(("clean_done", ok_list, fail_list, backup_root, True))
-                        return
+                        continue
                     manifest.append({
                         "path": it.path, "target_id": it.target_id,
                         "target_name": it.target_name, "category": it.category,
@@ -2518,14 +2611,18 @@ class App:
                     self.q.put(("progress", int(idx / len(chosen) * 45), f"校验 {it.name}"))
                     if not os.path.exists(it.path):
                         fail_list.append((it, "条目已不存在"))
-                        self.q.put(("clean_done", ok_list, fail_list, "", False))
-                        return
+                        continue
+                to_delete.append(it)
             if do_backup:
-                self._write_manifest(backup_root, manifest)
-            # 阶段 2：分批送入回收站（每批 <= 10，逐批校验，出错立即停止）
-            total = len(chosen)
-            for bstart in range(0, total, BATCH_SIZE):
-                batch = chosen[bstart:bstart + BATCH_SIZE]
+                if manifest:
+                    self._write_manifest(backup_root, manifest)
+                else:
+                    # 没有任何条目备份成功：不留下空的备份记录
+                    shutil.rmtree(backup_root, ignore_errors=True)
+            # 阶段 2：分批送入回收站（每批 <= 10；失败条目跳过，继续清理后续条目）
+            total = max(len(to_delete), 1)
+            for bstart in range(0, len(to_delete), BATCH_SIZE):
+                batch = to_delete[bstart:bstart + BATCH_SIZE]
                 for it in batch:
                     pct = 45 + int((bstart + 1) / total * 55)
                     self.q.put(("progress", min(pct, 99), f"清理 {it.name}"))
@@ -2534,9 +2631,6 @@ class App:
                         ok_list.append(it)
                     else:
                         fail_list.append((it, msg))
-                # 批次校验：任一条失败，立即停止
-                if any(f[0] in batch for f in fail_list):
-                    break
         finally:
             self.q.put(("clean_done", ok_list, fail_list, backup_root, do_backup))
 
@@ -2582,10 +2676,9 @@ class App:
         msg = (f"清理完成。\n\n成功：{len(ok_list)} 项，约 {format_size(freed)}\n"
                f"失败/跳过：{len(fail_list)} 项\n"
                + (f"备份位置：{backup_root}\n（确认各程序正常后可自行删除备份；清理项也可从回收站还原）\n"
-                  if do_backup else "未创建备份；清理项已从回收站移除途径，可在回收站还原。\n")
-               + ("\n批次中出现失败，已按安全策略立即停止后续批次。\n" if fail_list else "")
+                  if do_backup else "未创建备份；清理项已移入回收站，可在回收站还原。\n")
+               + ("\n已跳过失败条目并继续完成其余条目的清理。\n" if fail_list else "")
                + (f"\n详细日志：{log_path}" if log_path else ""))
-        messagebox.showinfo("清理结果", msg, parent=self.root)
         # 关闭明细窗口并重新扫描刷新列表
         for w in list(self.detail_windows):
             try:
@@ -2594,6 +2687,11 @@ class App:
                 pass
         self._refresh_backups()
         self._start_scan()
+        if fail_list:
+            # 有失败条目：弹出失败明细窗口（逐条显示原因分析，右键可打开所在文件夹）
+            CleanFailDialog(self, fail_list, ok_list, freed, backup_root, do_backup, log_path)
+        else:
+            messagebox.showinfo("清理结果", msg, parent=self.root)
 
     # --------------------------- 其他 --------------------------- #
     def _export_report(self):
@@ -2648,9 +2746,10 @@ class App:
   1. 扫描阶段完全只读，不修改、不移动、不删除任何文件。
   2. 清理前弹窗列出受影响路径与风险，需两次确认。
   3. 默认先完整备份到 %USERPROFILE%\\AgentCacheCleaner_Backup\\时间戳\\
-     备份失败立即中止；磁盘空间不足会拦截。
+     单个条目备份失败时跳过该条目（不删除）并继续其余条目；磁盘空间不足会拦截。
   4. 通过 Windows 回收站删除（可还原），不做永久删除。
-  5. 每批最多 {BATCH_SIZE} 项，逐批校验，任一项失败立即停止后续批次。
+  5. 每批最多 {BATCH_SIZE} 项，逐批校验；失败条目跳过并继续清理其余条目，
+     清理结束后弹窗列出失败条目与原因分析，可右键打开所在文件夹。
   6. 拒绝符号链接/联接点、拒绝盘符根目录、拒绝扫描根目录之外的路径。
 """
         txt.insert("1.0", content)
@@ -2843,7 +2942,7 @@ class CleanConfirmDialog:
         else:
             note = ("备份位置：" + backup_root + "\n" if do_backup
                     else "⚠ 未创建完整备份，清理项已移入回收站，可自行在回收站还原！\n")
-            note += ("方式：移入回收站，每批最多 10 项逐批校验，出错立即停止。\n"
+            note += ("方式：移入回收站，每批最多 10 项逐批校验；失败条目自动跳过并继续清理其余条目。\n"
                      + ("注意：检测到相关程序正在运行，部分缓存可能被占用而跳过。"
                         if app.running_procs else ""))
             nl = tk.Label(bottom, bg=C["BG"], fg=C["MUTED"], justify="left", anchor="w",
@@ -3312,6 +3411,7 @@ class UpdateDialog:
 
     def _finish_update(self, dest):
         try:
+            verify_update_file(dest, self.info.get("size") or 0)
             launch_self_update(dest, sys.executable, os.getpid())
         except Exception as exc:
             self._update_failed(exc)
@@ -3328,6 +3428,159 @@ class UpdateDialog:
         save_skipped_tag(self.info.get("tag", ""))
         self.app._skipped_tag = self.info.get("tag", "")
         self.w.destroy()
+
+
+class CleanFailDialog:
+    """清理失败条目窗口：列出失败条目与原因分析，右键/双击可打开所在文件夹。"""
+
+    def __init__(self, app, fail_list, ok_list, freed, backup_root, do_backup, log_path=""):
+        self.app = app
+        self.fail_list = list(fail_list)
+        self.log_path = log_path
+        self.rows = {}
+        C = app.C
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title("清理失败条目")
+        w.geometry("1120x620")
+        w.minsize(820, 460)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+
+        outer = tk.Frame(w, bg=C["BG"], padx=14, pady=12)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1, minsize=180)
+
+        ttl = tk.Label(outer, text=f"清理完成：成功 {len(ok_list)} 项（释放 {format_size(freed)}），"
+                                   f"失败并跳过 {len(self.fail_list)} 项",
+                       bg=C["BG"], fg=C["FG"], font=("Microsoft YaHei UI", 12, "bold"),
+                       anchor="w")
+        app._reg(ttl, bg="BG", fg="FG")
+        ttl.grid(row=0, column=0, sticky="w")
+
+        tip = ("已跳过失败条目并继续完成其余条目的清理。下表列出失败条目及原因分析；"
+               "右键条目或双击可打开所在文件夹。")
+        lb = tk.Label(outer, text=tip, bg=C["BG"], fg=C["MUTED"],
+                      font=("Microsoft YaHei UI", 9), anchor="w", justify="left")
+        app._reg(lb, bg="BG", fg="MUTED")
+        lb.grid(row=1, column=0, sticky="w", pady=(4, 8))
+
+        card = tk.Frame(outer, bg=C["SURFACE"], padx=2, pady=2)
+        app._reg(card, bg="SURFACE")
+        card.grid(row=2, column=0, sticky="nsew")
+        card.grid_propagate(False)
+        sf = tk.Frame(card, bg=C["SURFACE"])
+        app._reg(sf, bg="SURFACE")
+        sf.pack(fill="both", expand=True)
+        sf.pack_propagate(False)
+
+        cols = ("idx", "target", "category", "size", "path", "reason")
+        heads = [("序号", 50), ("扫描目标", 120), ("占用类型", 150),
+                 ("大小", 90), ("路径", 420), ("失败原因分析", 470)]
+        tree = ttk.Treeview(sf, columns=cols, show="headings", selectmode="browse")
+        for col, (title, width) in zip(cols, heads):
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="w", stretch=False)
+        self.tree = tree
+        attach_scrollbars(tree, sf, horizontal=True)
+        enable_tree_column_resize(tree)
+        tree.bind("<Button-3>", self._on_right_click)
+        tree.bind("<Double-1>", self._on_double_click)
+
+        for i, (it, raw_msg) in enumerate(self.fail_list, 1):
+            reason = analyze_failure(raw_msg, it.path)
+            iid = f"f{i}"
+            self.rows[iid] = (it, reason)
+            tree.insert("", "end", iid=iid, values=(
+                str(i), it.target_name or "", it.category or "",
+                format_size(it.size or 0), it.path, reason))
+
+        foot_parts = []
+        if do_backup and backup_root:
+            foot_parts.append(f"备份位置：{backup_root}")
+        else:
+            foot_parts.append("未创建备份：已清理项可在 Windows 回收站还原")
+        if log_path:
+            foot_parts.append(f"详细日志：{log_path}")
+        foot = tk.Label(outer, text="    ".join(foot_parts), bg=C["BG"], fg=C["MUTED"],
+                        font=("Microsoft YaHei UI", 8), anchor="w", justify="left")
+        app._reg(foot, bg="BG", fg="MUTED")
+        foot.grid(row=3, column=0, sticky="w", pady=(8, 0))
+
+        bar = tk.Frame(outer, bg=C["BG"])
+        app._reg(bar, bg="BG")
+        bar.grid(row=4, column=0, sticky="e", pady=(10, 0))
+        app._btn(bar, "打开所选文件夹", self._open_selected).pack(side="left", padx=(0, 8))
+        app._btn(bar, "关闭", w.destroy, bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="left")
+
+    def _menu(self):
+        C = self.app.C
+        m = tk.Menu(self.w, tearoff=0, bg=C["SURFACE"], fg=C["FG"],
+                    activebackground=C["ACTIVE_BG"], activeforeground=C["FG"],
+                    bd=1, relief="flat", font=("Microsoft YaHei UI", 9))
+        m.add_command(label="📂  打开所在文件夹", command=self._open_selected)
+        m.add_command(label="📋  复制完整路径", command=self._copy_selected)
+        m.add_command(label="📋  复制失败原因", command=self._copy_reason)
+        return m
+
+    def _on_right_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row or row not in self.rows:
+            return
+        self.tree.selection_set(row)
+        m = self._menu()
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def _on_double_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if row and row in self.rows:
+            self.tree.selection_set(row)
+            self._open_selected()
+
+    def _selected(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.rows:
+            return None, ""
+        it, reason = self.rows[sel[0]]
+        return it, reason
+
+    def _open_selected(self):
+        it, _ = self._selected()
+        if it is None:
+            messagebox.showinfo("未选择条目", "请先在列表中选择一条失败记录。", parent=self.w)
+            return
+        target = it.path
+        if not os.path.exists(target):
+            # 条目已被移动或部分删除时，打开最近的仍存在的上级目录
+            p = os.path.dirname(target)
+            while p and not os.path.exists(p):
+                parent = os.path.dirname(p)
+                if parent == p:
+                    break
+                p = parent
+            target = p or target
+        self.app._open_path(target)
+
+    def _copy_selected(self):
+        it, _ = self._selected()
+        if it is None:
+            return
+        self.app._copy_path(it.path)
+
+    def _copy_reason(self):
+        it, reason = self._selected()
+        if it is None:
+            return
+        self.app.root.clipboard_clear()
+        self.app.root.clipboard_append(reason)
+        self.app.root.update()
 
 
 class CleanHistoryWindow:
@@ -3440,6 +3693,15 @@ class CleanHistoryWindow:
                 "end",
                 f"{format_size(int(it.get('size', 0))):>10s}  {it.get('target_name', ''):<14s}  "
                 f"{it.get('category', ''):<18s}  {it.get('path', '')}\n")
+        failed_items = rec.get("failed_items") or []
+        if failed_items:
+            self.detail.insert("end", "\n" + "=" * 40 + " 失败/跳过条目（已跳过并继续清理） " + "=" * 40 + "\n")
+            for it in failed_items:
+                self.detail.insert(
+                    "end",
+                    f"{format_size(int(it.get('size', 0))):>10s}  {it.get('target_name', ''):<14s}  "
+                    f"{it.get('path', '')}\n"
+                    f"{'':>12s}原因：{it.get('reason', '未知原因')}\n")
         self.detail.configure(state="disabled")
 
     def _clear_history(self):
