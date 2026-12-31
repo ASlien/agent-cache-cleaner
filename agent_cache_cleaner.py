@@ -2,7 +2,9 @@
 """
 智能体清理助手 (Agent Cleaner)
 扫描并安全清理豆包工作 / WorkBuddy / WorkBuddy AI / 豆包 / 千问 / 千问办公 /
-夸克 kbot / DeepSeek Harness / 其他智能体在 C 盘产生的缓存、日志与临时文件。
+夸克 kbot / DeepSeek Harness / 其他智能体 / 模型与编码助手
+（LobsterAI / Qoder / TRAE / Cline / Loomy / Raccoon / MiniMax Code / ZCode / Gemini）
+在 C 盘产生的缓存、日志与临时文件。
 
 安全设计：
 1. 默认只扫描、不改动任何文件；清理必须用户勾选并二次确认。
@@ -36,9 +38,11 @@ except Exception:
     HAS_PIL = False
 
 APP_TITLE = "智能体清理助手"
-APP_VERSION = "2.6"
+APP_VERSION = "2.8"
 UPDATE_API = "https://api.github.com/repos/ASlien/agent-cache-cleaner/releases/latest"
 UPDATE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_update.json")
+CLEAN_HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_history.json")
+MAX_HISTORY_RECORDS = 200
 BATCH_SIZE = 10
 MAX_SCAN_DEPTH = 5
 MAX_ENTRIES_PER_SCAN = 4000
@@ -188,6 +192,66 @@ TARGETS = [
         ],
     },
     {
+        "id": "model_tools",
+        "name": "模型与编码助手（LobsterAI / Qoder / TRAE / Cline / Loomy / Raccoon / MiniMax Code / ZCode / Gemini）",
+        "short": "模型助手",
+        "icon": ("模", "#ec4899"),
+        "processes": [
+            "Qoder-win-x64-user.exe", "Qoder.exe", "Trae.exe", "TraeCN.exe",
+            "Cline.exe", "LobsterAI.exe", "Loomy.exe", "Raccoon.exe",
+            "MiniMaxCode.exe", "ZCode.exe", "gemini.exe",
+        ],
+        "roots": [
+            # LobsterAI（有道）
+            ("%APPDATA%\\LobsterAI", 4),
+            ("%LOCALAPPDATA%\\LobsterAI", 4),
+            ("%APPDATA%\\NetEase\\LobsterAI", 3),
+            ("%USERPROFILE%\\.lobsterai", 3),
+            # Qoder / Qoder 中国版
+            ("%APPDATA%\\Qoder", 4),
+            ("%LOCALAPPDATA%\\Qoder", 4),
+            ("%LOCALAPPDATA%\\qoder-updater", 2),
+            ("%USERPROFILE%\\.qoder", 3),
+            ("%USERPROFILE%\\.qoder-cn", 3),
+            # TRAE（字节）
+            ("%APPDATA%\\TRAE", 4),
+            ("%LOCALAPPDATA%\\TRAE", 4),
+            ("%APPDATA%\\TraeCN", 4),
+            ("%LOCALAPPDATA%\\TraeCN", 4),
+            ("%USERPROFILE%\\.trae", 3),
+            ("%USERPROFILE%\\.trae-cn", 3),
+            # Cline
+            ("%APPDATA%\\Cline", 4),
+            ("%LOCALAPPDATA%\\Cline", 3),
+            ("%USERPROFILE%\\.cline", 3),
+            # Loomy
+            ("%APPDATA%\\Loomy", 4),
+            ("%LOCALAPPDATA%\\Loomy", 3),
+            ("%USERPROFILE%\\.loomy", 3),
+            # Raccoon
+            ("%APPDATA%\\Raccoon", 4),
+            ("%LOCALAPPDATA%\\Raccoon", 3),
+            ("%USERPROFILE%\\.raccoon", 3),
+            # MiniMax Code / 国际版
+            ("%APPDATA%\\MiniMax", 4),
+            ("%APPDATA%\\MiniMaxCode", 4),
+            ("%LOCALAPPDATA%\\MiniMax", 3),
+            ("%USERPROFILE%\\.minimax", 3),
+            ("%USERPROFILE%\\.minimax-code", 3),
+            # ZCode（智谱）
+            ("%APPDATA%\\ZCode", 4),
+            ("%LOCALAPPDATA%\\ZCode", 3),
+            ("%APPDATA%\\ZhipuAI", 3),
+            ("%USERPROFILE%\\.zcode", 3),
+            # Gemini / Google Code Assist
+            ("%APPDATA%\\Google\\Gemini", 3),
+            ("%LOCALAPPDATA%\\Google\\GeminiCLI", 4),
+            ("%LOCALAPPDATA%\\gemini-cli", 3),
+            ("%USERPROFILE%\\.gemini", 3),
+            ("%USERPROFILE%\\.google\\gemini", 3),
+        ],
+    },
+    {
         "id": "agents",
         "name": "其他智能体（通用目录）",
         "short": "其他智能体",
@@ -198,7 +262,6 @@ TARGETS = [
             ("%USERPROFILE%\\.codebuddy", 3),
             ("%USERPROFILE%\\.agents", 3),
             ("%USERPROFILE%\\.quark-agent", 3),
-            ("%USERPROFILE%\\.qoder-cn", 3),
             ("%USERPROFILE%\\.copilot", 3),
             ("%LOCALAPPDATA%\\CodeBuddyExtension", 3),
             ("%USERPROFILE%\\.xparse-cli", 2),
@@ -254,6 +317,44 @@ NEVER_DELETE_EXACT = [
     "%APPDATA%\\Quark",
     "%APPDATA%\\The Quark Authors",
     "%APPDATA%\\quark-cloud-drive",
+    # v2.7 模型与编码助手根目录：禁止整体删除
+    "%APPDATA%\\LobsterAI",
+    "%LOCALAPPDATA%\\LobsterAI",
+    "%APPDATA%\\NetEase\\LobsterAI",
+    "%USERPROFILE%\\.lobsterai",
+    "%APPDATA%\\Qoder",
+    "%LOCALAPPDATA%\\Qoder",
+    "%USERPROFILE%\\.qoder",
+    "%USERPROFILE%\\.qoder-cn",
+    "%APPDATA%\\TRAE",
+    "%LOCALAPPDATA%\\TRAE",
+    "%APPDATA%\\TraeCN",
+    "%LOCALAPPDATA%\\TraeCN",
+    "%USERPROFILE%\\.trae",
+    "%USERPROFILE%\\.trae-cn",
+    "%APPDATA%\\Cline",
+    "%LOCALAPPDATA%\\Cline",
+    "%USERPROFILE%\\.cline",
+    "%APPDATA%\\Loomy",
+    "%LOCALAPPDATA%\\Loomy",
+    "%USERPROFILE%\\.loomy",
+    "%APPDATA%\\Raccoon",
+    "%LOCALAPPDATA%\\Raccoon",
+    "%USERPROFILE%\\.raccoon",
+    "%APPDATA%\\MiniMax",
+    "%APPDATA%\\MiniMaxCode",
+    "%LOCALAPPDATA%\\MiniMax",
+    "%USERPROFILE%\\.minimax",
+    "%USERPROFILE%\\.minimax-code",
+    "%APPDATA%\\ZCode",
+    "%LOCALAPPDATA%\\ZCode",
+    "%APPDATA%\\ZhipuAI",
+    "%USERPROFILE%\\.zcode",
+    "%APPDATA%\\Google\\Gemini",
+    "%LOCALAPPDATA%\\Google\\GeminiCLI",
+    "%LOCALAPPDATA%\\gemini-cli",
+    "%USERPROFILE%\\.gemini",
+    "%USERPROFILE%\\.google\\gemini",
     "%USERPROFILE%",
 
     "%USERPROFILE%\\Desktop",
@@ -412,6 +513,24 @@ PROTECTED_NAMES = {
     "aio_stat_libaem": ("夸克统计容器", "protected", "夸克统计容器，禁止整体清理；可勾选内部日志目录"),
     "partitions": ("隔离分区容器", "protected", "隔离分区可能含登录态与本地存储，禁止整体清理；请展开勾选内部具体缓存"),
     "quarkupdater": ("夸克更新程序", "protected", "夸克更新程序多版本目录，禁止整体清理；可勾选内部 Update 下载缓存与 Crashpad"),
+    # v2.7 模型与编码助手核心容器
+    "lobsterai": ("LobsterAI 应用容器", "protected", "LobsterAI 应用数据容器，禁止整体清理；请展开勾选内部缓存"),
+    "qoder": ("Qoder 应用容器", "protected", "Qoder 应用数据容器，禁止整体清理；请展开勾选内部缓存"),
+    "qoder-cn": ("Qoder 中国版入口", "protected", "Qoder 中国版启动入口与配置，禁止清理"),
+    "trae": ("TRAE 应用容器", "protected", "TRAE 应用数据容器，禁止整体清理；请展开勾选内部缓存"),
+    "traecn": ("TRAE 中国版容器", "protected", "TRAE 中国版应用数据容器，禁止整体清理"),
+    "cline": ("Cline 应用容器", "protected", "Cline 配置与对话数据容器，禁止整体清理；请展开勾选内部缓存"),
+    "loomy": ("Loomy 应用容器", "protected", "Loomy 应用数据容器，禁止整体清理"),
+    "raccoon": ("Raccoon 应用容器", "protected", "Raccoon 应用数据容器，禁止整体清理"),
+    "minimax": ("MiniMax 应用容器", "protected", "MiniMax 应用数据容器，禁止整体清理"),
+    "minimaxcode": ("MiniMax Code 容器", "protected", "MiniMax Code 配置与会话数据，禁止整体清理"),
+    "zcode": ("ZCode 应用容器", "protected", "ZCode 应用数据容器，禁止整体清理"),
+    "zhipuai": ("智谱应用容器", "protected", "智谱应用数据容器，禁止整体清理"),
+    "gemini": ("Gemini 应用容器", "protected", "Gemini / Google Code Assist 配置与会话数据，禁止整体清理"),
+    "gemini-cli": ("Gemini CLI 容器", "protected", "Gemini CLI 配置与历史，禁止整体清理；请展开勾选内部缓存"),
+    "models": ("本地模型目录", "protected", "模型权重或本地模型文件，删除会破坏功能且难以恢复，禁止清理"),
+    "model_cache": ("模型缓存", "protected", "本地模型与权重缓存，删除可能导致重新下载大量文件，默认保护"),
+    "checkpoints": ("模型检查点", "protected", "模型检查点文件，默认保护"),
 }
 
 # 名称精确匹配 -> (类别, 影响等级, 说明)
@@ -475,6 +594,18 @@ CACHE_NAMES = {
     "extensions_crx_cache": ("浏览器/应用缓存", "safe", "扩展包缓存，会自动重建"),
     "optimization_guide_hint_cache_store": ("浏览器/应用缓存", "safe", "优化提示缓存，会自动重建"),
     "resource_cache": ("图片与资源缓存", "safe", "图片与静态资源缓存，会自动重建"),
+    # v2.7 模型与编码助手缓存
+    "prompt-cache": ("模型提示缓存", "safe", "模型提示词/补全缓存，会自动重建，不影响程序运行"),
+    "completion-cache": ("模型补全缓存", "safe", "代码补全缓存，会自动重建，不影响程序运行"),
+    "tool-cache": ("工具调用缓存", "safe", "工具调用结果缓存，会自动重建，不影响程序运行"),
+    "llm-cache": ("模型响应缓存", "safe", "模型响应临时缓存，会自动重建，不影响程序运行"),
+    "cli-cache": ("CLI 缓存", "safe", "命令行助手缓存，会自动重建，不影响运行"),
+    "editor-cache": ("编辑器缓存", "safe", "编辑器界面与索引缓存，会自动重建"),
+    "asset-cache": ("静态资源缓存", "safe", "静态资源缓存，会自动重新下载"),
+    "file-cache": ("文件读取缓存", "safe", "文件读取临时缓存，会自动重建"),
+    "webview-cache": ("内置网页缓存", "safe", "内置 WebView 缓存，会自动重建"),
+    "cache-v2": ("应用缓存", "safe", "应用磁盘缓存，会自动重建"),
+    "wasm-cache": ("Wasm 编译缓存", "safe", "Wasm 编译缓存，会自动重建"),
 }
 
 LOG_NAMES = {
@@ -507,6 +638,15 @@ LOG_NAMES = {
     "crash-upload": ("崩溃转储", "low", "千问办公崩溃上传队列，不影响程序运行"),
     "fatal-artifacts": ("崩溃转储", "low", "千问办公致命错误转储，不影响程序运行"),
     "migration-telemetry": ("日志与诊断", "low", "迁移遥测日志，不影响程序运行"),
+    # v2.7 模型与编码助手日志
+    "agent-logs": ("日志与诊断", "low", "模型助手运行日志，不影响程序运行"),
+    "cli-logs": ("日志与诊断", "low", "命令行助手日志，不影响程序运行"),
+    "lsp-logs": ("日志与诊断", "low", "语言服务日志，不影响程序运行"),
+    "mcp-logs": ("日志与诊断", "low", "MCP 工具调用日志，不影响程序运行"),
+    "debug-logs": ("日志与诊断", "low", "调试日志，不影响程序运行"),
+    "crash-reports": ("崩溃转储", "low", "崩溃报告缓存，不影响程序运行"),
+    "sentry": ("崩溃转储", "low", "错误上报缓存，不影响程序运行"),
+    "shell-outputs-v2": ("临时文件", "low", "命令输出临时文件，不影响程序运行"),
 }
 
 DB_SUFFIXES = (".db", ".db-shm", ".db-wal", ".sqlite", ".sqlite3", ".ldb")
@@ -543,6 +683,14 @@ UPDATE_NAMES = {
     "task-package-staging": ("更新与安装缓存", "medium", "迁移任务包暂存区，不影响程序运行"),
     "remote_resource_cache": ("可重下资源缓存", "medium", "夸克下载的图像/嵌入模型等远程资源缓存，不影响核心功能；清理后按需重新下载"),
     "quarkacceleratorupgrade": ("更新与安装缓存", "medium", "夸克加速组件升级缓存，不影响程序运行"),
+    # v2.7 模型与编码助手更新包
+    "qoderupdater": ("更新与安装缓存", "medium", "Qoder 更新安装包缓存，不影响程序运行；清理后下次更新会重新下载"),
+    "trae-updater": ("更新与安装缓存", "medium", "TRAE 更新包缓存，不影响程序运行；清理后可能重新下载"),
+    "update-cache": ("更新与安装缓存", "medium", "应用更新缓存，不影响程序运行；清理后可能重新下载"),
+    "installer-cache": ("更新与安装缓存", "medium", "安装包缓存，不影响程序运行；清理后可能重新下载"),
+    "auto-update": ("更新与安装缓存", "medium", "自动更新暂存目录，不影响程序运行"),
+    "installer.exe": ("更新与安装缓存", "medium", "更新程序安装包，不影响程序运行；清理后下次更新会重新下载"),
+    "setup.exe": ("更新与安装缓存", "medium", "安装程序包缓存，不影响程序运行；清理后可能需要重新下载"),
 }
 
 SESSION_NAMES = {
@@ -658,6 +806,44 @@ NO_DELETE_BUT_EXPAND = {
         "%APPDATA%\\Quark",
         "%APPDATA%\\quark-cloud-drive",
         "%APPDATA%\\The Quark Authors",
+        # v2.7 模型与编码助手：受保护容器继续展开内部缓存
+        "%APPDATA%\\LobsterAI",
+        "%LOCALAPPDATA%\\LobsterAI",
+        "%APPDATA%\\NetEase\\LobsterAI",
+        "%USERPROFILE%\\.lobsterai",
+        "%APPDATA%\\Qoder",
+        "%LOCALAPPDATA%\\Qoder",
+        "%USERPROFILE%\\.qoder",
+        "%USERPROFILE%\\.qoder-cn",
+        "%APPDATA%\\TRAE",
+        "%LOCALAPPDATA%\\TRAE",
+        "%APPDATA%\\TraeCN",
+        "%LOCALAPPDATA%\\TraeCN",
+        "%USERPROFILE%\\.trae",
+        "%USERPROFILE%\\.trae-cn",
+        "%APPDATA%\\Cline",
+        "%LOCALAPPDATA%\\Cline",
+        "%USERPROFILE%\\.cline",
+        "%APPDATA%\\Loomy",
+        "%LOCALAPPDATA%\\Loomy",
+        "%USERPROFILE%\\.loomy",
+        "%APPDATA%\\Raccoon",
+        "%LOCALAPPDATA%\\Raccoon",
+        "%USERPROFILE%\\.raccoon",
+        "%APPDATA%\\MiniMax",
+        "%APPDATA%\\MiniMaxCode",
+        "%LOCALAPPDATA%\\MiniMax",
+        "%USERPROFILE%\\.minimax",
+        "%USERPROFILE%\\.minimax-code",
+        "%APPDATA%\\ZCode",
+        "%LOCALAPPDATA%\\ZCode",
+        "%APPDATA%\\ZhipuAI",
+        "%USERPROFILE%\\.zcode",
+        "%APPDATA%\\Google\\Gemini",
+        "%LOCALAPPDATA%\\Google\\GeminiCLI",
+        "%LOCALAPPDATA%\\gemini-cli",
+        "%USERPROFILE%\\.gemini",
+        "%USERPROFILE%\\.google\\gemini",
     )
 }
 # 动态展开分区/应用容器的直接子目录（如 Partitions/<分区ID>）
@@ -851,6 +1037,27 @@ def save_skipped_tag(tag):
     try:
         with open(UPDATE_SKIP_FILE, "w", encoding="utf-8") as f:
             json.dump({"skip_tag": tag}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def load_clean_history():
+    """读取清理历史记录（每次清理的时间、条目、大小与备份情况）。"""
+    try:
+        if os.path.isfile(CLEAN_HISTORY_FILE):
+            with open(CLEAN_HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def save_clean_history(records):
+    try:
+        with open(CLEAN_HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(records[-MAX_HISTORY_RECORDS:], f, ensure_ascii=False, indent=1)
     except Exception:
         pass
 
@@ -1150,7 +1357,7 @@ class App:
         self.root.geometry("1440x980")
         self.root.minsize(1180, 780)
 
-        self.mode = "dark"
+        self.mode = "light"
         self.C = THEMES[self.mode]
         self._themed = []
         self.detail_windows = []
@@ -1164,6 +1371,7 @@ class App:
         self.running_procs = {}
         self._update_busy = False
         self._skipped_tag = load_skipped_tag()
+        self.history = load_clean_history()
 
         self.apply_theme()
         self._build()
@@ -1442,7 +1650,7 @@ class App:
         for r in range(5):
             outer.rowconfigure(r, weight=0)
         outer.rowconfigure(5, weight=4, minsize=160)
-        outer.rowconfigure(6, weight=2, minsize=210)
+        outer.rowconfigure(6, weight=2, minsize=246)
 
         # 标题栏：左侧强调色条 + 标题，右侧「作者：ASlien」渐变徽标、皮肤滑块与功能按钮
         head = tk.Frame(outer, bg=C["BG"])
@@ -1479,7 +1687,7 @@ class App:
         sw = tk.Frame(head, bg=C["BG"], padx=4, pady=2)
         self._reg(sw, bg="BG")
         sw.pack(side="right", padx=(0, 10))
-        self.mode_label = tk.Label(sw, text="夜间", bg=C["BG"], fg=C["MUTED"],
+        self.mode_label = tk.Label(sw, text="日间", bg=C["BG"], fg=C["MUTED"],
                                    font=("Microsoft YaHei UI", 9, "bold"))
         self._reg(self.mode_label, bg="BG", fg="MUTED")
         self.mode_label.pack(side="left", padx=(0, 6))
@@ -1508,11 +1716,14 @@ class App:
         cells = tk.Frame(card, bg=C["SURFACE"])
         self._reg(cells, bg="SURFACE")
         cells.pack(side="left", fill="x", expand=True)
+        cols = 6 if len(TARGETS) > 10 else len(TARGETS)
         for i, t in enumerate(TARGETS):
+            row, col = divmod(i, cols)
             cell = tk.Frame(cells, bg=C["SURFACE"])
             self._reg(cell, bg="SURFACE")
-            cell.grid(row=0, column=i, sticky="w", padx=(0, 6))
-            cells.columnconfigure(i, weight=1)
+            cell.grid(row=row, column=col, sticky="w", padx=(0, 6), pady=(0, 2))
+            cells.columnconfigure(col, weight=1)
+            cells.rowconfigure(row, weight=1)
             v = tk.BooleanVar(value=True)
             self.target_vars[t["id"]] = v
             self._icon_badge(cell, t).pack(side="left", padx=(0, 5))
@@ -1718,8 +1929,12 @@ class App:
         self.clean_btn = self._btn(actions, "一键清理所选", self._start_clean,
                                    bg="RED", fg="WHITE", bold=True)
         self.clean_btn.pack(fill="x")
-        ttk.Label(actions, text="清理前强制备份 + 送入回收站，可在左下角备份区还原",
-                  style="CardMuted.TLabel").pack(anchor="w", pady=(6, 0))
+        self.history_btn = self._btn(actions, "清理记录和大小", self._show_clean_history,
+                                     bg="SURFACE2", fg="ACCENT", bold=True)
+        self.history_btn.pack(fill="x", pady=(5, 0))
+        self._update_history_btn()
+        ttk.Label(actions, text="清理前可创建备份 + 送入回收站，可在左下角备份区还原",
+                  style="CardMuted.TLabel").pack(anchor="w", pady=(5, 0))
         self._refresh_backups()
 
     # --------------------------- 扫描 --------------------------- #
@@ -1997,6 +2212,29 @@ class App:
         else:
             self.warn_frame.grid_forget()
 
+    # --------------------------- 清理历史 --------------------------- #
+    def _update_history_btn(self):
+        total = sum(int(r.get("size", 0)) for r in self.history)
+        self.history_btn.configure(
+            text=f"📊 清理记录和大小（{len(self.history)} 次 · {format_size(total)}）")
+
+    def _append_clean_history(self, ok_list, fail_list, backup_root, do_backup, freed):
+        self.history.append({
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "size": freed,
+            "count": len(ok_list),
+            "failed": len(fail_list),
+            "backup": backup_root if do_backup else "",
+            "items": [{"path": it.path, "name": it.name, "target_name": it.target_name,
+                       "category": it.category, "size": it.size, "impact": it.impact}
+                      for it in ok_list],
+        })
+        save_clean_history(self.history)
+        self._update_history_btn()
+
+    def _show_clean_history(self):
+        CleanHistoryWindow(self)
+
     # --------------------------- 备份区 --------------------------- #
     @staticmethod
     def _backup_root():
@@ -2232,7 +2470,9 @@ class App:
         do_backup = dlg1.do_backup
 
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_root = os.path.join(os.path.expanduser("~"), "AgentCacheCleaner_Backup", stamp)
+        # 未勾选备份时不创建任何备份目录或备份记录
+        backup_root = (os.path.join(os.path.expanduser("~"), "AgentCacheCleaner_Backup", stamp)
+                       if do_backup else "")
         if do_backup:
             free = shutil.disk_usage(os.path.splitdrive(backup_root)[0] + "\\").free
             if free < total_size * 1.05:
@@ -2268,7 +2508,6 @@ class App:
                         self._write_manifest(backup_root, manifest)
                         self.q.put(("clean_done", ok_list, fail_list, backup_root, True))
                         return
-                    drive, _ = os.path.splitdrive(it.path)
                     manifest.append({
                         "path": it.path, "target_id": it.target_id,
                         "target_name": it.target_name, "category": it.category,
@@ -2279,9 +2518,10 @@ class App:
                     self.q.put(("progress", int(idx / len(chosen) * 45), f"校验 {it.name}"))
                     if not os.path.exists(it.path):
                         fail_list.append((it, "条目已不存在"))
-                        self.q.put(("clean_done", ok_list, fail_list, backup_root, True))
+                        self.q.put(("clean_done", ok_list, fail_list, "", False))
                         return
-            self._write_manifest(backup_root, manifest)
+            if do_backup:
+                self._write_manifest(backup_root, manifest)
             # 阶段 2：分批送入回收站（每批 <= 10，逐批校验，出错立即停止）
             total = len(chosen)
             for bstart in range(0, total, BATCH_SIZE):
@@ -2317,6 +2557,7 @@ class App:
         self.scan_btn.configure(state="normal")
         self.prog["value"] = 100
         freed = sum(it.size for it in ok_list)
+        self._append_clean_history(ok_list, fail_list, backup_root, do_backup, freed)
         self.status.configure(text=f"清理结束：成功 {len(ok_list)} 项，释放 {format_size(freed)}，跳过/失败 {len(fail_list)} 项")
 
         # 写操作日志
@@ -2561,25 +2802,47 @@ class CleanConfirmDialog:
             txt.insert("end", line, (it.impact,))
         txt.configure(state="disabled")
 
+        if step == 1:
+            # 放大的备份提示框：突出「先创建完整备份」及不备份时的回收站还原说明
+            self.backup_var = tk.BooleanVar(value=True)
+            bk_box = tk.Frame(outer, bg=C["SURFACE2"], padx=14, pady=10,
+                              highlightbackground=C["ACCENT"], highlightthickness=2)
+            app._reg(bk_box, bg="SURFACE2", highlightbackground="ACCENT")
+            bk_box.pack(fill="x", pady=(8, 0))
+            bc = tk.Checkbutton(
+                bk_box, text="先创建完整备份（强烈建议，额外占用约同等空间）",
+                variable=self.backup_var, bg=C["SURFACE2"], fg=C["FG"],
+                activebackground=C["SURFACE2"], activeforeground=C["FG"],
+                selectcolor=C["SURFACE"], relief="flat", anchor="w",
+                font=("Microsoft YaHei UI", 12, "bold"))
+            app._reg(bc, bg="SURFACE2", fg="FG", activebackground="SURFACE2",
+                     activeforeground="FG", selectcolor="SURFACE")
+            bc.pack(fill="x", anchor="w")
+            d1 = tk.Label(
+                bk_box, anchor="w", justify="left", bg=C["SURFACE2"], fg=C["MUTED"],
+                font=("Microsoft YaHei UI", 9),
+                text="备份保存于 %USERPROFILE%\\AgentCacheCleaner_Backup\\时间戳，可在主界面左下角备份区查看、恢复或删除。")
+            app._reg(d1, bg="SURFACE2", fg="MUTED")
+            d1.pack(fill="x", anchor="w", pady=(4, 0))
+            self.backup_hint = tk.Label(
+                bk_box, anchor="w", justify="left", bg=C["SURFACE2"], fg=C["MUTED"],
+                font=("Microsoft YaHei UI", 10, "bold"),
+                text="如不创建完整备份，清理项仍会移入 Windows 回收站，可自行在回收站还原（清空回收站后无法恢复）。")
+            app._reg(self.backup_hint, bg="SURFACE2", fg="MUTED")
+            self.backup_hint.pack(fill="x", anchor="w", pady=(4, 0))
+            self.backup_var.trace_add("write", lambda *_: self._update_backup_hint())
+            self._update_backup_hint()
+
         bottom = tk.Frame(outer, bg=C["BG"])
         app._reg(bottom, bg="BG")
         bottom.pack(fill="x", pady=(10, 0))
         if step == 1:
-            self.backup_var = tk.BooleanVar(value=True)
-            bc = tk.Checkbutton(bottom, text="先创建完整备份（强烈建议，额外占用约同等空间）",
-                                variable=self.backup_var, bg=C["SURFACE"], fg=C["FG"],
-                                activebackground=C["SURFACE"], activeforeground=C["FG"],
-                                selectcolor=C["SURFACE2"], relief="flat",
-                                font=("Microsoft YaHei UI", 9), anchor="w")
-            app._reg(bc, bg="SURFACE", fg="FG", activebackground="SURFACE",
-                     activeforeground="FG", selectcolor="SURFACE2")
-            bc.pack(side="left")
             app._btn(bottom, "取消", self.cancel).pack(side="right", padx=(8, 0))
             app._btn(bottom, "下一步（第 2 步）", self.confirm,
                      bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="right")
         else:
             note = ("备份位置：" + backup_root + "\n" if do_backup
-                    else "⚠ 未创建备份，仅可通过 Windows 回收站还原！\n")
+                    else "⚠ 未创建完整备份，清理项已移入回收站，可自行在回收站还原！\n")
             note += ("方式：移入回收站，每批最多 10 项逐批校验，出错立即停止。\n"
                      + ("注意：检测到相关程序正在运行，部分缓存可能被占用而跳过。"
                         if app.running_procs else ""))
@@ -2592,6 +2855,15 @@ class CleanConfirmDialog:
                      bg="RED", fg="WHITE", bold=True).pack(side="right")
 
         w.wait_window(w)
+
+    def _update_backup_hint(self):
+        """未勾选备份时，将回收站还原提示高亮为警示色。"""
+        if not hasattr(self, "backup_hint"):
+            return
+        C = self.app.C
+        key = "MUTED" if self.backup_var.get() else "ORANGE"
+        self.backup_hint.configure(fg=C[key])
+        self.app._reg(self.backup_hint, fg=key)
 
     def confirm(self):
         if hasattr(self, "backup_var"):
@@ -3056,6 +3328,134 @@ class UpdateDialog:
         save_skipped_tag(self.info.get("tag", ""))
         self.app._skipped_tag = self.info.get("tag", "")
         self.w.destroy()
+
+
+class CleanHistoryWindow:
+    """清理记录窗口：按次展示每次清理的时间、大小与条目明细，并支持清除历史。"""
+
+    def __init__(self, app):
+        self.app = app
+        C = app.C
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title("清理记录和大小")
+        w.geometry("1060x660")
+        w.minsize(780, 500)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+
+        outer = tk.Frame(w, bg=C["BG"], padx=14, pady=12)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(1, weight=3, minsize=160)
+        outer.rowconfigure(2, weight=2, minsize=140)
+
+        self.summary = ttk.Label(outer, text="", style="Header.TLabel")
+        self.summary.grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        rec_card = tk.Frame(outer, bg=C["SURFACE"], padx=2, pady=2)
+        app._reg(rec_card, bg="SURFACE")
+        rec_card.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+        rec_card.grid_propagate(False)
+        rec_sf = tk.Frame(rec_card, bg=C["SURFACE"])
+        app._reg(rec_sf, bg="SURFACE")
+        rec_sf.pack(fill="both", expand=True)
+        rec_sf.pack_propagate(False)
+        cols = ("time", "count", "size", "failed", "backup")
+        heads = [("清理时间", 180), ("清理条目", 100), ("清理大小", 120),
+                 ("失败/跳过", 100), ("是否备份", 100)]
+        tree = ttk.Treeview(rec_sf, columns=cols, show="headings", selectmode="browse")
+        for col, (title, width) in zip(cols, heads):
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="w", stretch=False)
+        self.tree = tree
+        attach_scrollbars(tree, rec_sf, horizontal=True)
+        enable_tree_column_resize(tree)
+        tree.bind("<<TreeviewSelect>>", lambda _e: self._show_items())
+
+        det_card = tk.Frame(outer, bg=C["SURFACE"], padx=2, pady=2)
+        app._reg(det_card, bg="SURFACE")
+        det_card.grid(row=2, column=0, sticky="nsew")
+        det_card.grid_propagate(False)
+        det_sf = tk.Frame(det_card, bg=C["SURFACE"])
+        app._reg(det_sf, bg="SURFACE")
+        det_sf.pack(fill="both", expand=True)
+        det_sf.pack_propagate(False)
+        txt = tk.Text(det_sf, bg=C["SURFACE2"], fg=C["FG"], relief="flat", wrap="none",
+                      font=("Consolas", 9), highlightthickness=0, padx=8, pady=6)
+        app._reg(txt, bg="SURFACE2", fg="FG")
+        self.detail = txt
+        attach_scrollbars(txt, det_sf, horizontal=True)
+
+        bar = tk.Frame(outer, bg=C["BG"])
+        app._reg(bar, bg="BG")
+        bar.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        app._btn(bar, "查看条目明细", self._show_items).pack(side="left", padx=(0, 8))
+        app._btn(bar, "清除历史", self._clear_history, bg="RED", fg="WHITE").pack(side="left", padx=(0, 8))
+        app._btn(bar, "关闭", w.destroy, bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="left")
+
+        self._load()
+
+    def _load(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        recs = self.app.history
+        total_size = sum(int(r.get("size", 0)) for r in recs)
+        total_count = sum(int(r.get("count", 0)) for r in recs)
+        self.summary.configure(
+            text=f"共 {len(recs)} 次清理 · 累计释放 {format_size(total_size)} · 共清理 {total_count} 项")
+        for idx, r in enumerate(recs):
+            iid = f"h{idx}"
+            self.tree.insert("", "end", iid=iid, values=(
+                r.get("time", ""), str(r.get("count", 0)), format_size(int(r.get("size", 0))),
+                str(r.get("failed", 0)), "已备份" if r.get("backup") else "未备份"))
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("end", "选择上方任意一次清理记录，查看本次清理的具体条目与大小。")
+        self.detail.configure(state="disabled")
+        if recs:
+            self.tree.selection_set("h0")
+
+    def _show_items(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            rec = self.app.history[int(sel[0][1:])]
+        except (ValueError, IndexError):
+            return
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert(
+            "end",
+            f"清理时间：{rec.get('time', '')}    清理大小：{format_size(int(rec.get('size', 0)))}    "
+            f"条目：{len(rec.get('items', []))}    失败/跳过：{rec.get('failed', 0)}\n"
+            f"备份：{rec.get('backup') or '未创建备份（仅可从回收站还原）'}\n"
+            + "-" * 100 + "\n")
+        for it in rec.get("items", []):
+            self.detail.insert(
+                "end",
+                f"{format_size(int(it.get('size', 0))):>10s}  {it.get('target_name', ''):<14s}  "
+                f"{it.get('category', ''):<18s}  {it.get('path', '')}\n")
+        self.detail.configure(state="disabled")
+
+    def _clear_history(self):
+        if not self.app.history:
+            messagebox.showinfo("无历史记录", "当前没有清理历史记录。", parent=self.w)
+            return
+        if not messagebox.askyesno(
+                "清除清理历史",
+                f"确定清除全部 {len(self.app.history)} 条清理历史吗？\n\n"
+                "仅清除历史记录，不会删除已有备份或回收站中的文件。",
+                parent=self.w):
+            return
+        self.app.history = []
+        save_clean_history([])
+        self.app._update_history_btn()
+        self._load()
 
 
 def main():

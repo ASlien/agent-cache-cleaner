@@ -2,7 +2,7 @@
 
 面向 Windows 的智能体缓存与产物占用扫描、安全清理工具。
 
-扫描豆包工作、WorkBuddy、WorkBuddy AI、豆包、千问、千问办公、夸克 kbot、DeepSeek Harness、其他智能体及智能体产物目录在 C 盘产生的缓存、日志、临时文件和产物快照，标明占用类型与影响程度，按勾选一键清理。
+扫描豆包工作、WorkBuddy、WorkBuddy AI、豆包、千问、千问办公、夸克 kbot、DeepSeek Harness、模型与编码助手（LobsterAI / Qoder / Qoder 中国版 / TRAE / Cline / Loomy / Raccoon / MiniMax Code / MiniMax Code 国际版 / ZCode / Gemini）、其他智能体及智能体产物目录在 C 盘产生的缓存、日志、临时文件和产物快照，标明占用类型与影响程度，按勾选一键清理。
 
 ## 主要功能
 
@@ -11,5 +11,5 @@
 
 ## 下载与更新
 
-- 在 [Releases](../../releases) 下载 `AgentCleaner-v2.6.exe`（单文件，无需安装）。
+- 在 [Releases](../../releases) 下载 `AgentCleaner-v2.8.exe`（单文件，无需安装）。
 - 程序内置检查更新，发现新版本会提示并可一键更新、跳转下载页面或跳过。
