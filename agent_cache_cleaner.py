@@ -15,10 +15,12 @@
    失败条目与原因分析会在清理结束后弹窗列出（可右键打开所在文件夹）。
 """
 
+import bisect
 import ctypes
 from ctypes import wintypes
 import csv
 import datetime
+import hashlib
 import json
 import os
 import queue
@@ -27,6 +29,9 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 import tkinter as tk
@@ -39,7 +44,7 @@ except Exception:
     HAS_PIL = False
 
 APP_TITLE = "智能体清理助手"
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.8.2"
 UPDATE_API = "https://api.github.com/repos/ASlien/agent-cleaner/releases/latest"
 UPDATE_PAGE = "https://github.com/ASlien/agent-cleaner/releases"
 UPDATE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_update.json")
@@ -48,6 +53,24 @@ MAX_HISTORY_RECORDS = 200
 BATCH_SIZE = 10
 MAX_SCAN_DEPTH = 5
 MAX_ENTRIES_PER_SCAN = 4000
+DIR_STATS_MAX_FILES = 50000
+MIN_ENTRIES_PER_TARGET = 200
+# 内置代理预设池（仅存在于代码中，UI/提示/错误文案不得出现具体域名或 URL）
+GH_PROXY_PREFIXES = (
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://gh.noki.icu/",
+)
+# GitHub 官方资产主机白名单：任何下载目标（代理前的原始 URL）必须属于此集合
+GITHUB_ASSET_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+PROBE_RANGE_BYTES = 262144  # Range: bytes=0-262143，用于下载方式测速
+GH_PROXY_ERROR = "加速代理请求失败，可重试直连、重新选择下载方式或跳转下载页面"
+SHA256_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 
 # --------------------------------------------------------------------------- #
 # 日间 / 夜间皮肤配色
@@ -307,6 +330,10 @@ NEVER_DELETE_EXACT = [
     "%LOCALAPPDATA%\\Qianwen\\User Data",
     "%APPDATA%\\QwenWorkCN",
     "%USERPROFILE%\\.cache",
+    # 更新程序根目录：禁止整体删除，仅展开清理内部下载缓存
+    "%LOCALAPPDATA%\\@genieworkbuddy-desktop-updater",
+    "%LOCALAPPDATA%\\QianwenUpdater",
+    "%LOCALAPPDATA%\\qoder-updater",
     # 新目标根目录：禁止整体删除
     "%APPDATA%\\@deepseek-ai",
     "%USERPROFILE%\\.dsh",
@@ -533,6 +560,10 @@ PROTECTED_NAMES = {
     "models": ("本地模型目录", "protected", "模型权重或本地模型文件，删除会破坏功能且难以恢复，禁止清理"),
     "model_cache": ("模型缓存", "protected", "本地模型与权重缓存，删除可能导致重新下载大量文件，默认保护"),
     "checkpoints": ("模型检查点", "protected", "模型检查点文件，默认保护"),
+    # 剪贴板图片容器（仅允许按文件名正则勾选内部时间戳图片）
+    "clipboard-images": ("临时剪贴板图片容器", "protected", "剪贴板图片目录，禁止整体清理；仅可勾选内部时间戳图片缓存"),
+    # 连接器市场容器（内部 icons 为已白名单图标资源缓存，仅补扫内部白名单子项）
+    "connectors-marketplace": ("连接器市场容器", "protected", "连接器市场数据目录，禁止整体清理；仅可勾选内部图标资源缓存"),
 }
 
 # 名称精确匹配 -> (类别, 影响等级, 说明)
@@ -722,19 +753,65 @@ SESSION_NAMES = {
 }
 
 # 名称中包含这些片段的目录/文件，默认保护（避免误伤 DOT 开头的个人目录等）
+# 仅对未命中精确白名单的名称生效，防止遮蔽已核验的精确缓存规则
 PROTECTED_SUBSTRINGS = (
     "user-", "key", "token", "secret", "credential", "password", "cert",
 )
+# 时间戳剪贴板图片缓存：保守正则，仅匹配明确命名格式的图片文件
+CLIPBOARD_IMAGE_RE = re.compile(
+    r"^clipboard-\d{4}-\d{2}-\d{2}t.*\.(png|jpe?g|webp|gif)$")
 
 
 def expand_path(pattern):
     return os.path.normpath(os.path.expandvars(os.path.expanduser(pattern)))
 
 
+# 其余扫描根（含重叠根与产物根）：禁止作为整体条目被删除，仅展开内部识别出的缓存
+NEVER_DELETE_EXACT.extend([
+    "%APPDATA%\\DoubaoWork",
+    "%APPDATA%\\WorkBuddy",
+    "%APPDATA%\\WorkBuddy AI",
+    "%USERPROFILE%\\.workbuddy-computer-use",
+    "%USERPROFILE%\\.workbuddy-key-fallback",
+    "%APPDATA%\\Doubao",
+    "%LOCALAPPDATA%\\DoubaoIme",
+    "%LOCALAPPDATA%\\DoubaoLinkRouter",
+    "%APPDATA%\\QianwenShell",
+    "%USERPROFILE%\\.qwenworkcn\\app-data\\com.qwenwork.qwoffice",
+    "%LOCALAPPDATA%\\Quark\\aio_stat_libaem",
+    "%USERPROFILE%\\.codebuddy",
+    "%USERPROFILE%\\.agents",
+    "%USERPROFILE%\\.quark-agent",
+    "%USERPROFILE%\\.copilot",
+    "%LOCALAPPDATA%\\CodeBuddyExtension",
+    "%USERPROFILE%\\.xparse-cli",
+    "%USERPROFILE%\\.lark-cli",
+    "%USERPROFILE%\\.sheetagent",
+    "%USERPROFILE%\\.our-free-model",
+    "%USERPROFILE%\\.workbuddy-ai\\workspace",
+    "%USERPROFILE%\\.workbuddy\\workspace",
+    "%USERPROFILE%\\.workbuddy-ai\\artifact-index",
+    "%USERPROFILE%\\.workbuddy\\artifact-index",
+    "%USERPROFILE%\\.workbuddy-ai\\app\\attachment-staging",
+    "%USERPROFILE%\\.workbuddy\\app\\attachment-staging",
+    "%USERPROFILE%\\.qwenworkcn\\workspace",
+    "%USERPROFILE%\\.qwenworkcn\\shell-outputs",
+    "%APPDATA%\\QwenWorkCN\\agent-runtime",
+    "%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default\\.doubaowork\\agent_mode\\workspace",
+    "%LOCALAPPDATA%\\Doubao\\User Data\\Default\\.doubao\\agent_mode\\workspace",
+])
+
 NEVER_DELETE_SET = {expand_path(p).casefold() for p in NEVER_DELETE_EXACT}
+# 兜底不变量：任何扫描根都不得被整体删除（防止未来新增目标时遗漏）
+NEVER_DELETE_SET |= {expand_path(p).casefold() for t in TARGETS for p, _ in t["roots"]}
 # 这些目录禁止整体删除，但必须继续展开扫描其内部缓存
 NO_DELETE_BUT_EXPAND = {
     expand_path(p).casefold() for p in (
+        # 更新程序根目录：禁止整体删除，仅展开清理内部下载缓存
+        "%LOCALAPPDATA%\\@genieworkbuddy-desktop-updater",
+        "%LOCALAPPDATA%\\QianwenUpdater",
+        "%LOCALAPPDATA%\\qoder-updater",
+        "%LOCALAPPDATA%\\qwen-work-cn-updater",
         "%LOCALAPPDATA%\\DoubaoWork\\User Data",
         "%LOCALAPPDATA%\\DoubaoWork\\User Data\\Default",
         "%LOCALAPPDATA%\\Doubao\\User Data",
@@ -860,6 +937,15 @@ SESSION_CONTAINER_SET = {
     expand_path("%USERPROFILE%\\.workbuddy-ai\\workspace\\sessions").casefold(),
     expand_path("%USERPROFILE%\\.workbuddy\\workspace\\sessions").casefold(),
 }
+# 已核验的小型缓存容器：主扫描因公平预算未展开时，用独立小配额补扫内部白名单子项
+TARGETED_EXPAND_DIRS = {
+    os.path.normcase(expand_path(p)).casefold() for p in (
+        "%USERPROFILE%\\.workbuddy\\clipboard-images",
+        "%USERPROFILE%\\.workbuddy-ai\\clipboard-images",
+        "%USERPROFILE%\\.workbuddy\\connectors-marketplace",
+    )
+}
+TARGETED_EXPAND_LIMIT = 64
 
 
 def should_expand_dir(path):
@@ -919,11 +1005,10 @@ def classify(full_path, name, is_dir, rel_parts):
     if not is_dir and (low in LOG_EXACT_FILES or low.endswith(LOG_SUFFIXES)):
         return ("日志与诊断", "low", "运行/诊断文件，清理不影响程序运行，仅丢失排障线索")
 
-    # 保护路径片段（含凭据/密钥字样）
-    if any(s in low for s in PROTECTED_SUBSTRINGS):
-        return ("凭据与密钥", "protected", "名称包含凭据/密钥特征，禁止清理以防账号或授权异常")
-
-    # 3. 精确缓存名单
+    # 3. 精确白名单优先于子串保护：已明确登记的缓存/日志/更新/会话规则
+    #    不得被 cert/token/key 等子串遮蔽（如 certificaterevocation、
+    #    trusttokenkeycommitments）；更上方 PROTECTED_NAMES / NEVER_DELETE_SET /
+    #    数据库与日志后缀拦截仍然优先，安全底线不变。
     if low in CACHE_NAMES:
         cat, lvl, desc = CACHE_NAMES[low]
         return (cat, lvl, desc + "；不影响程序运行")
@@ -933,17 +1018,28 @@ def classify(full_path, name, is_dir, rel_parts):
         cat, lvl, desc = LOG_NAMES[low]
         return (cat, lvl, desc)
 
-    # 5. 更新包/安装缓存
+    # 5. 更新包/安装缓存（精确）
     if low in UPDATE_NAMES:
         cat, lvl, desc = UPDATE_NAMES[low]
         return (cat, lvl, desc + "；不影响程序运行")
-    if any(s in low for s in ("updater", "updatedownload", "-updater")):
-        return ("更新与安装缓存", "medium", "更新组件缓存，清理后可能重新下载；不影响程序运行")
 
-    # 6. 临时会话/状态
+    # 6. 临时会话/状态（精确）
     if low in SESSION_NAMES:
         cat, lvl, desc = SESSION_NAMES[low]
         return (cat, lvl, desc)
+
+    # 保护路径片段（未命中精确白名单、但含凭据/密钥字样的未知名称仍一律保护）
+    if any(s in low for s in PROTECTED_SUBSTRINGS):
+        return ("凭据与密钥", "protected", "名称包含凭据/密钥特征，禁止清理以防账号或授权异常")
+
+    # 时间戳剪贴板图片缓存（中影响，不进入默认「安全+日志」预设）
+    if not is_dir and CLIPBOARD_IMAGE_RE.match(low):
+        return ("临时剪贴板图片", "medium",
+                "时间戳剪贴板图片缓存，清理后无法回溯历史剪贴板图片，不影响程序运行")
+
+    # 更新组件子串规则（位于凭据子串保护之后，避免含凭据特征的未知项被放宽）
+    if any(s in low for s in ("updater", "updatedownload", "-updater")):
+        return ("更新与安装缓存", "medium", "更新组件缓存，清理后可能重新下载；不影响程序运行")
 
     # 7. 通用目录名推断（仅在已处于扫描根目录内时）
     if is_dir:
@@ -963,31 +1059,131 @@ def classify(full_path, name, is_dir, rel_parts):
     return ("其他业务/未知数据", "protected", "未识别为缓存或临时文件，默认保护，禁止清理以确保程序正常运行")
 
 
-def dir_stats(path, max_files=20000):
-    """统计目录大小与文件数，跳过重解析点，容错处理。"""
+def dir_stats(path, max_files=DIR_STATS_MAX_FILES, with_meta=False):
+    """统计目录大小与文件数，跳过重解析点/联接点（不跟随到 C 盘外）。
+
+    达到 max_files 时返回 truncated=True，避免静默截断导致大小失真。
+    """
     total = 0
     count = 0
+    truncated = False
+    if is_reparse(path):
+        return (0, 0, True) if with_meta else (0, 0)
     stack = [path]
-    while stack and count < max_files:
+    while stack:
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for e in it:
                     try:
-                        if e.is_symlink() or (getattr(e.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+                        st = e.stat(follow_symlinks=False)
+                        if e.is_symlink() or (getattr(st, "st_file_attributes", 0) & 0x400):
                             continue
                         if e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                         else:
-                            total += e.stat(follow_symlinks=False).st_size
+                            total += st.st_size
                             count += 1
                             if count >= max_files:
+                                truncated = True
                                 break
                     except OSError:
                         continue
         except OSError:
             continue
-    return total, count
+        if truncated:
+            break
+    return (total, count, truncated) if with_meta else (total, count)
+
+
+def _norm_key(path):
+    """统一路径键：大小写无关、分隔符统一为 '/'，供 bisect 区间去重使用。"""
+    return os.path.normcase(os.path.abspath(path)).casefold().replace("\\", "/")
+
+
+def dir_stats_cached(path, cache, max_files=DIR_STATS_MAX_FILES):
+    """按 (路径, max_files) 缓存 (size, file_count, truncated, preview)，避免不同上限互相污染。"""
+    key = (_norm_key(path), max_files)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    total, count, truncated = dir_stats(path, max_files=max_files, with_meta=True)
+    preview = ""
+    try:
+        with os.scandir(path) as it:
+            names = [e.name for e in it]
+        if names:
+            preview = "、".join(sorted(names[:8]))
+            if len(names) > 8:
+                preview += "…"
+    except OSError:
+        pass
+    if truncated:
+        note = f"文件数超过 {max_files} 上限，大小为部分统计"
+        preview = (preview + "；" if preview else "") + note
+    result = (total, count, truncated, preview)
+    cache[key] = result
+    return result
+
+
+def _sorted_keys(items):
+    """返回条目的规范化路径有序列表（用于 bisect 区间去重）。"""
+    return sorted({_norm_key(it.path) for it in items})
+
+
+def has_descendant_key(key, sorted_keys):
+    """有序路径集合中是否存在 key 的后代（严格带路径分隔符）。"""
+    prefix = _norm_key(key).rstrip("/") + "/"
+    i = bisect.bisect_left(sorted_keys, prefix)
+    return i < len(sorted_keys) and sorted_keys[i].startswith(prefix)
+
+
+def has_ancestor_key(key, sorted_keys):
+    """有序路径集合中是否存在 key 的祖先（逐层向上二分查找）。"""
+    parent = _norm_key(key).rsplit("/", 1)[0]
+    while "/" in parent:
+        i = bisect.bisect_left(sorted_keys, parent)
+        if i < len(sorted_keys) and sorted_keys[i] == parent:
+            return True
+        parent = parent.rsplit("/", 1)[0]
+    return False
+
+
+def effective_summary_items(items):
+    """汇总去重口径：仅统计「叶子」条目（列表中无后代），单条展示大小保持不变。
+
+    受保护容器递归统计了全部子文件，展开后子项又独立入列；只保留叶子条目后，
+    各汇总卡片为不重叠的占用并集，total = cleanable + caution + protected。
+    """
+    keys = _sorted_keys(items)
+    seen = set()
+    out = []
+    for it in items:
+        k = _norm_key(it.path)
+        if k in seen:
+            continue
+        seen.add(k)
+        if not has_descendant_key(k, keys):
+            out.append(it)
+    return out
+
+
+def prune_covered_items(items):
+    """清理去重：移除被同批上级目录覆盖的后代项，返回 (保留项, 被覆盖项)。"""
+    keys = _sorted_keys(items)
+    seen = set()
+    kept, removed = [], []
+    for it in items:
+        k = _norm_key(it.path)
+        if k in seen:
+            removed.append(it)
+            continue
+        seen.add(k)
+        if has_ancestor_key(k, keys):
+            removed.append(it)
+        else:
+            kept.append(it)
+    return kept, removed
 
 
 def get_running_targets():
@@ -1064,47 +1260,210 @@ def save_clean_history(records):
         pass
 
 
-def fetch_latest_release(timeout=6):
-    """只读获取 GitHub 最新 Release 信息与 exe 附件地址。"""
+def _url_open(opener, req, timeout):
+    """统一 urlopen 入口，允许单元测试注入 mock opener。"""
+    if opener is not None:
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _close_response(resp):
+    close = getattr(resp, "close", None)
+    if callable(close):
+        close()
+
+
+def _is_github_asset_url(url):
+    """校验原始下载 URL 为 https 且主机在 GitHub 资产白名单内。"""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return False
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return False
+    if parts.username or parts.password or parts.port not in (None, 443):
+        return False
+    return parts.hostname.lower() in GITHUB_ASSET_HOSTS
+
+
+def validate_release_info(data):
+    """严格校验 Release API 响应，返回规范化更新信息；异常响应直接拒绝。"""
+    if not isinstance(data, dict):
+        raise ValueError("更新响应格式无效")
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag or parse_version(tag) <= (0, 0, 0):
+        raise ValueError("更新响应缺少有效版本号")
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("更新响应缺少资产列表")
+    exe_assets = [a for a in assets
+                  if isinstance(a, dict)
+                  and str(a.get("name") or "").lower().endswith(".exe")]
+    if not exe_assets:
+        raise ValueError("更新响应缺少 exe 安装包")
+    asset = exe_assets[0]
+    asset_url = str(asset.get("browser_download_url") or "")
+    if not _is_github_asset_url(asset_url):
+        raise ValueError("更新响应中的下载地址不在可信主机白名单内")
+    size = asset.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise ValueError("更新响应中的文件大小无效")
+    digest = str(asset.get("digest") or data.get("digest") or "").strip()
+    if not digest:
+        sha256 = ""  # 兼容未提供 digest 的旧响应
+    else:
+        m = SHA256_RE.match(digest)
+        if not m:
+            raise ValueError("更新响应中的文件摘要无效")
+        sha256 = m.group(1).lower()
+    html_url = str(data.get("html_url") or UPDATE_PAGE)
+    if not html_url.startswith("https://github.com/"):
+        html_url = UPDATE_PAGE
+    return {
+        "tag": tag,
+        "name": str(data.get("name") or ""),
+        "body": str(data.get("body") or ""),
+        "url": html_url,
+        "published": str(data.get("published_at") or "")[:10],
+        "asset_url": asset_url,
+        "asset_name": str(asset.get("name") or ""),
+        "size": size,
+        "sha256": sha256,
+    }
+
+
+def fetch_latest_release(timeout=6, opener=None):
+    """直连只读获取 GitHub 最新 Release 信息并严格校验响应。"""
     req = urllib.request.Request(UPDATE_API, headers={
         "Accept": "application/vnd.github+json",
         "User-Agent": f"AgentCleaner/{APP_VERSION}",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    resp = _url_open(opener, req, timeout)
+    try:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    assets = [a for a in data.get("assets", [])
-              if str(a.get("name", "")).lower().endswith(".exe")]
-    asset = assets[0] if assets else {}
-    return {
-        "tag": str(data.get("tag_name") or ""),
-        "name": str(data.get("name") or ""),
-        "body": str(data.get("body") or ""),
-        "url": str(data.get("html_url") or UPDATE_PAGE),
-        "published": str(data.get("published_at") or "")[:10],
-        "asset_url": str(asset.get("browser_download_url") or ""),
-        "asset_name": str(asset.get("name") or ""),
-        "size": int(asset.get("size") or 0),
-    }
+    finally:
+        _close_response(resp)
+    return validate_release_info(data)
 
 
-def download_update(url, dest, progress_cb=None, timeout=90):
+def fetch_latest_release_via_proxy(timeout=6, opener=None):
+    """依次尝试内置加速代理预设检查更新；任一成功即返回校验后的信息。"""
+    for prefix in GH_PROXY_PREFIXES:
+        req = urllib.request.Request(prefix + UPDATE_API, headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"AgentCleaner/{APP_VERSION}",
+        })
+        try:
+            resp = _url_open(opener, req, timeout)
+            try:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            finally:
+                _close_response(resp)
+            return validate_release_info(data)
+        except Exception:
+            continue
+    # 统一抛出不含任何具体代理域名的通用错误文案
+    raise RuntimeError(GH_PROXY_ERROR)
+
+
+def probe_download_speed(url, use_proxy, timeout=7, opener=None):
+    """对直连或加速代理测速（Range 片段请求），只返回数值结果，不泄露域名。"""
+    if not _is_github_asset_url(url):
+        return {"ok": False, "speed": 0.0, "bytes": 0, "elapsed": 0.0}
+    candidates = list(GH_PROXY_PREFIXES) if use_proxy else [""]
+    for prefix in candidates:
+        target = prefix + url
+        start = time.monotonic()
+        got = 0
+        try:
+            req = urllib.request.Request(target, headers={
+                "User-Agent": f"AgentCleaner/{APP_VERSION}",
+                "Range": f"bytes=0-{PROBE_RANGE_BYTES - 1}",
+            })
+            resp = _url_open(opener, req, timeout=timeout)
+            try:
+                status = getattr(resp, "status", None)
+                if status is None:
+                    status = getattr(resp, "code", 200)
+                if int(status) >= 400:
+                    continue
+                while got < PROBE_RANGE_BYTES:
+                    chunk = resp.read(min(65536, PROBE_RANGE_BYTES - got))
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    if time.monotonic() - start >= timeout:
+                        break
+            finally:
+                _close_response(resp)
+        except Exception:
+            continue
+        elapsed = max(time.monotonic() - start, 0.001)
+        if got >= 1024:
+            return {"ok": True, "speed": got / elapsed, "bytes": got,
+                    "elapsed": elapsed}
+    return {"ok": False, "speed": 0.0, "bytes": 0, "elapsed": 0.0}
+
+
+def download_update(url, dest, progress_cb=None, timeout=90, expected_size=0,
+                    opener=None):
+    """下载单个 URL 到 dest；优先用 Content-Length，缺失时用 expected_size 保证进度百分比正确。"""
     req = urllib.request.Request(url, headers={"User-Agent": f"AgentCleaner/{APP_VERSION}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
+    resp = _url_open(opener, req, timeout)
+    try:
+        headers = getattr(resp, "headers", None) or {}
+        total = int(headers.get("Content-Length") or 0) or int(expected_size or 0)
         done = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress_cb and total:
-                progress_cb(done, total)
+        with open(dest, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress_cb and total:
+                    progress_cb(min(done, total), total)
+    finally:
+        _close_response(resp)
     return dest
 
 
-def verify_update_file(dest, expected_size=0):
-    """校验下载的新版本 exe：存在、大小合理且为有效 PE 文件，避免用坏文件覆盖原程序。"""
+def _remove_quiet(path):
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def download_selected(url, dest, expected_size=0, expected_sha256="",
+                      use_proxy=False, progress_cb=None, timeout=90, opener=None):
+    """严格按用户选择下载并校验；选代理只用代理预设，选直连只直连，绝不自动切换。"""
+    if not _is_github_asset_url(url):
+        raise ValueError("更新下载地址不在可信主机白名单内")
+    expected_size = int(expected_size or 0)
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("发布信息中的 SHA-256 校验值无效")
+    candidates = [prefix + url for prefix in GH_PROXY_PREFIXES] if use_proxy else [url]
+    last_exc = None
+    for candidate in candidates:
+        _remove_quiet(dest)
+        try:
+            download_update(candidate, dest, progress_cb, timeout,
+                            expected_size, opener)
+            verify_update_file(dest, expected_size, expected_sha256)
+            return dest
+        except Exception as exc:
+            last_exc = exc
+            _remove_quiet(dest)
+    if use_proxy:
+        raise RuntimeError(GH_PROXY_ERROR)
+    raise RuntimeError(str(last_exc or "下载新版本失败"))
+
+
+def verify_update_file(dest, expected_size=0, expected_sha256=""):
+    """校验下载的新版本 exe：存在、大小合理、PE 头有效，且按发布信息校验 SHA-256。"""
     if not os.path.isfile(dest):
         raise RuntimeError("下载的新版本文件不存在")
     size = os.path.getsize(dest)
@@ -1113,20 +1472,43 @@ def verify_update_file(dest, expected_size=0):
     if expected_size and size != int(expected_size):
         raise RuntimeError(f"下载文件大小与发布信息不一致（期望 {format_size(int(expected_size))}，"
                            f"实际 {format_size(size)}）")
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise RuntimeError("发布信息中的 SHA-256 校验值无效")
+    h = hashlib.sha256()
     with open(dest, "rb") as f:
         head = f.read(2)
-    if head != b"MZ":
-        raise RuntimeError("下载文件不是有效的 Windows 可执行文件")
+        if head != b"MZ":
+            raise RuntimeError("下载文件不是有效的 Windows 可执行文件")
+        h.update(head)
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    if expected_sha256 and h.hexdigest() != expected_sha256:
+        raise RuntimeError("下载文件的 SHA-256 与发布信息不一致，已拒绝替换")
     return size
 
 
-def launch_self_update(new_exe, target_exe, pid):
-    """写出 PowerShell 替换脚本：等待本进程退出 → 重试覆盖 exe → 重新启动。
+def _ps_quote(value):
+    """PowerShell 单引号字符串转义（含中文与空格路径）。"""
+    return str(value).replace("'", "''")
 
-    说明：PyInstaller onefile 程序退出时，外层引导进程可能稍晚才释放 exe 文件锁，
-    因此这里先轮询等待进程退出，再对 Copy-Item 做多次重试，并把过程写入
-    apply_update.log 便于排查；仅在覆盖成功后才删除下载的临时文件。
+
+def launch_self_update(new_exe, target_exe, pid, expected_size=0,
+                       expected_sha256=""):
+    """写出 PowerShell 替换脚本：等待退出 → 重试覆盖 → 校验大小与 SHA-256 → 启动。
+
+    说明：PyInstaller onefile 程序退出时外层引导进程可能稍晚才释放 exe 文件锁，
+    因此先轮询等待进程退出，再对 Copy-Item 做多次重试，并把过程写入
+    apply_update.log 便于排查；仅当覆盖后的目标文件通过大小与 SHA-256 校验时
+    才启动新版本并删除下载临时文件，校验失败写日志、不启动坏文件。
     """
+    expected_size = int(expected_size or 0)
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("发布信息中的 SHA-256 校验值无效")
     workdir = os.path.dirname(new_exe)
     script = os.path.join(workdir, "apply_update.ps1")
     log = os.path.join(workdir, "apply_update.log")
@@ -1134,6 +1516,8 @@ def launch_self_update(new_exe, target_exe, pid):
           "$src = '%s'\r\n"
           "$dst = '%s'\r\n"
           "$log = '%s'\r\n"
+          "$expectedSize = %d\r\n"
+          "$expectedHash = '%s'\r\n"
           "function Write-Log($m) {\r\n"
           "  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}\r\n"
           "}\r\n"
@@ -1155,15 +1539,32 @@ def launch_self_update(new_exe, target_exe, pid):
           "  }\r\n"
           "}\r\n"
           "if ($ok) {\r\n"
-          "  Write-Log 'copy ok, starting new version'\r\n"
-          "  try { Start-Process -FilePath $dst } catch { Write-Log ('start failed: ' + $_.Exception.Message) }\r\n"
-          "  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+          "  $actualSize = 0\r\n"
+          "  try { $actualSize = (Get-Item -LiteralPath $dst).Length } catch { Write-Log ('stat failed: ' + $_.Exception.Message) }\r\n"
+          "  $sizeOk = ($actualSize -ge 1048576) -and (($expectedSize -le 0) -or ($actualSize -eq $expectedSize))\r\n"
+          "  $hashOk = $true\r\n"
+          "  if ($expectedHash -ne '') {\r\n"
+          "    try {\r\n"
+          "      $actualHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()\r\n"
+          "      $hashOk = ($actualHash -eq $expectedHash)\r\n"
+          "    } catch {\r\n"
+          "      $hashOk = $false\r\n"
+          "      Write-Log ('hash failed: ' + $_.Exception.Message)\r\n"
+          "    }\r\n"
+          "  }\r\n"
+          "  if ($sizeOk -and $hashOk) {\r\n"
+          "    Write-Log ('verified ok, size=' + $actualSize + ', starting new version')\r\n"
+          "    try { Start-Process -FilePath $dst } catch { Write-Log ('start failed: ' + $_.Exception.Message) }\r\n"
+          "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+          "  } else {\r\n"
+          "    Write-Log ('verify FAILED, refused to start: size=' + $actualSize + ' expectedSize=' + $expectedSize + ' hashOk=' + $hashOk)\r\n"
+          "  }\r\n"
           "} else {\r\n"
           "  Write-Log 'copy FAILED'\r\n"
           "}\r\n"
           "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
-          ) % (pid, new_exe.replace("'", "''"), target_exe.replace("'", "''"),
-               log.replace("'", "''"))
+          ) % (pid, _ps_quote(new_exe), _ps_quote(target_exe), _ps_quote(log),
+               expected_size, expected_sha256)
     with open(script, "w", encoding="utf-8-sig") as f:
         f.write(ps)
     ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
@@ -1178,11 +1579,11 @@ def launch_self_update(new_exe, target_exe, pid):
 class Item:
     __slots__ = ("key", "target_id", "target_name", "path", "name", "is_dir",
                  "category", "impact", "reason", "size", "file_count", "mtime",
-                 "preview", "selected")
+                 "preview", "selected", "truncated")
 
     def __init__(self, **kw):
         for k in self.__slots__:
-            setattr(self, k, kw.get(k))
+            setattr(self, k, kw.get(k, False if k == "truncated" else None))
         self.selected = False
 
 
@@ -2051,61 +2452,110 @@ class App:
 
     def _scan_worker(self, chosen):
         found = []
-        total_roots = sum(len(t["roots"]) for t in chosen)
+        stats_cache = {}
+        seen_dirs = {}
+        seen_keys = set()
+        # 先扫产物目标，使重叠路径优先归属「智能体产物目录」
+        ordered = sorted(chosen, key=lambda t: t["id"] != "artifacts")
+        n_targets = max(len(ordered), 1)
+        target_budget = max(MIN_ENTRIES_PER_TARGET, MAX_ENTRIES_PER_SCAN // n_targets)
+        total_roots = sum(len(t["roots"]) for t in ordered)
         done_roots = 0
-        for t in chosen:
-            for pattern, depth in t["roots"]:
+        for t in ordered:
+            roots = t["roots"]
+            budget_left = target_budget
+            for idx, (pattern, depth) in enumerate(roots):
                 root = expand_path(pattern)
                 done_roots += 1
                 self.q.put(("progress", int(done_roots / total_roots * 55),
                             f"扫描 {t['name']}：{root}"))
-                if not os.path.isdir(root):
+                if budget_left <= 0:
                     continue
-                self._walk(root, root, t, 0, depth, found)
+                if not os.path.isdir(root) or is_reparse(root):
+                    continue
+                # 按目标/根公平分配预算，未使用的配额自动结转给后续根
+                slots_left = len(roots) - idx
+                root_cap = max(1, budget_left // slots_left)
+                before = len(found)
+                self._walk(root, root, t, 0, depth, found,
+                           limit=before + root_cap, stats_cache=stats_cache,
+                           seen_dirs=seen_dirs, seen_keys=seen_keys)
+                budget_left -= len(found) - before
+        # 主扫描完成后，对已核验的小型缓存容器用独立配额补扫内部白名单子项；
+        # 不占用各目标/根的公平预算，seen_keys 保证全局不重复入列
+        targeted_seen = {}
+        target_by_id = {t["id"]: t for t in ordered}
+        for it in list(found):
+            if it.is_dir and os.path.normcase(it.path).casefold() in TARGETED_EXPAND_DIRS:
+                owner = target_by_id.get(it.target_id, ordered[0])
+                self._walk(it.path, it.path, owner, 0, 2, found,
+                           limit=len(found) + TARGETED_EXPAND_LIMIT,
+                           stats_cache=stats_cache,
+                           seen_dirs=targeted_seen, seen_keys=seen_keys)
         self.q.put(("scan_done", found, dict(self.running_procs)))
 
-    def _walk(self, cur, root, target, level, max_depth, found):
-        if len(found) >= MAX_ENTRIES_PER_SCAN:
+    def _walk(self, cur, root, target, level, max_depth, found, limit=None,
+              stats_cache=None, seen_dirs=None, seen_keys=None):
+        if limit is None:
+            limit = MAX_ENTRIES_PER_SCAN
+        stats_cache = stats_cache if stats_cache is not None else {}
+        seen_dirs = seen_dirs if seen_dirs is not None else {}
+        seen_keys = seen_keys if seen_keys is not None else set()
+        cur_key = _norm_key(cur)
+        remaining = max_depth - level
+        # 重叠根重复到达同一目录时，若已按更大（或相等）深度枚举过则跳过
+        if seen_dirs.get(cur_key, -1) >= remaining:
             return
+        if is_reparse(cur):
+            return
+        completed = True
         try:
             entries = list(os.scandir(cur))
         except OSError:
             return
         for e in entries:
-            if len(found) >= MAX_ENTRIES_PER_SCAN:
-                return
+            if len(found) >= limit:
+                completed = False
+                break
             name = e.name
             try:
-                is_dir = e.is_dir(follow_symlinks=False)
                 st = e.stat(follow_symlinks=False)
+                if e.is_symlink() or (getattr(st, "st_file_attributes", 0) & 0x400):
+                    continue  # 跳过重解析点/联接点，绝不跟随到 C 盘外
+                is_dir = e.is_dir(follow_symlinks=False)
                 path = e.path
             except OSError:
                 continue
+            key = _norm_key(path)
+            if key in seen_keys:
+                continue
             cat, impact, reason = classify(path, name, is_dir, [])
-            size = file_count = 0
             mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
             preview = ""
+            truncated = False
             if is_dir:
-                # 受保护目录不递归展开统计，避免扫描耗时；仍统计自身占用展示给用户
-                size, file_count = dir_stats(path, max_files=6000)
-                try:
-                    kids = sorted(os.listdir(path))[:8]
-                    preview = "、".join(kids) + ("…" if len(kids) == 8 else "")
-                except OSError:
-                    pass
+                # 按路径缓存统计与预览，避免重叠根重复递归；超限显式标注，不静默失真
+                size, file_count, truncated, preview = dir_stats_cached(
+                    path, stats_cache, max_files=DIR_STATS_MAX_FILES)
+                if truncated:
+                    reason += "（目录文件数超过统计上限，大小为部分统计）"
             else:
                 size, file_count = st.st_size, 1
-            item = Item(key=path.casefold(), target_id=target["id"],
-                        target_name=target["name"], path=path, name=name,
-                        is_dir=is_dir, category=cat, impact=impact, reason=reason,
-                        size=size, file_count=file_count, mtime=mtime,
-                        preview=preview)
-            found.append(item)
+            seen_keys.add(key)
+            found.append(Item(key=key, target_id=target["id"],
+                              target_name=target["name"], path=path, name=name,
+                              is_dir=is_dir, category=cat, impact=impact, reason=reason,
+                              size=size, file_count=file_count, mtime=mtime,
+                              preview=preview, truncated=truncated))
             # 命中可清理规则的目录直接作为整体条目展示（其大小已含全部子文件）；
             # 仅对「禁止整体删除但需展开」的容器目录继续深入，避免列表冗余与误删
             can_expand = (impact == "protected") and should_expand_dir(path)
             if is_dir and can_expand and level + 1 < max_depth:
-                self._walk(path, root, target, level + 1, max_depth, found)
+                self._walk(path, root, target, level + 1, max_depth, found,
+                           limit=limit, stats_cache=stats_cache,
+                           seen_dirs=seen_dirs, seen_keys=seen_keys)
+        # 仅完整枚举后才记录已扫描深度；因预算提前中断时允许后续根按更大预算重扫，避免漏扫
+        seen_dirs[cur_key] = remaining if completed else -1
 
     def _clear_tree(self):
         for iid in self.tree.get_children():
@@ -2134,7 +2584,9 @@ class App:
         self.scan_btn.configure(state="normal", text="重新扫描")
         self.clean_btn.configure(state="normal")
         self.prog["value"] = 100
-        self.status.configure(text=f"扫描完成：共 {len(self.items)} 项（只读扫描，未改动文件）")
+        trunc = sum(1 for it in self.items if it.truncated)
+        trunc_note = f"；{trunc} 项超大目录仅作部分统计" if trunc else ""
+        self.status.configure(text=f"扫描完成：共 {len(self.items)} 项（只读扫描，未改动文件{trunc_note}）")
 
     def _app_label(self, it):
         t = next((x for x in TARGETS if x["id"] == it.target_id), None)
@@ -2270,16 +2722,21 @@ class App:
         self._refresh_tree()
 
     def _update_sel_label(self):
-        n = sum(1 for it in self.items if it.selected and it.impact != "protected")
-        sz = sum(it.size for it in self.items if it.selected and it.impact != "protected")
+        sel = [it for it in self.items if it.selected and it.impact != "protected"]
+        sel, _ = prune_covered_items(sel)
+        n = len(sel)
+        sz = sum(it.size for it in sel)
         self.sel_label.configure(text=f"已选 {n} 项 · {format_size(sz)}")
 
     def _update_summary(self):
-        total = sum(it.size for it in self.items)
-        clean = sum(it.size for it in self.items if it.impact in ("safe", "low"))
-        artifacts = sum(it.size for it in self.items if it.target_id == "artifacts")
-        caution = sum(it.size for it in self.items if it.impact == "medium")
-        prot = sum(it.size for it in self.items if it.impact == "protected")
+        # 口径：按路径区间去重，仅统计叶子条目（无后代出现在列表中）；
+        # 单条展示大小不变，卡片大小为不重叠的占用并集，避免容器与子项重复计数。
+        eff = effective_summary_items(self.items)
+        total = sum(it.size for it in eff)
+        clean = sum(it.size for it in eff if it.impact in ("safe", "low"))
+        artifacts = sum(it.size for it in eff if it.target_id == "artifacts")
+        caution = sum(it.size for it in eff if it.impact == "medium")
+        prot = sum(it.size for it in eff if it.impact == "protected")
         self.sum_labels["total"].configure(text=format_size(total))
         self.sum_labels["cleanable"].configure(text=format_size(clean))
         self.sum_labels["artifacts"].configure(text=format_size(artifacts))
@@ -2539,6 +2996,14 @@ class App:
         if not chosen:
             messagebox.showinfo("未选择内容", "请先勾选要清理的缓存项。", parent=self.root)
             return
+        # 祖先/后代同时入选时移除被覆盖的后代，避免重复备份删除与还原冲突
+        chosen, covered = prune_covered_items(chosen)
+        if covered:
+            messagebox.showinfo("已合并重叠条目",
+                                f"已自动跳过 {len(covered)} 个被上级目录覆盖的子项，"
+                                "避免重复备份与还原冲突。", parent=self.root)
+        if not chosen:
+            return
         bad = [it for it in chosen if it.impact == "protected"]
         if bad:
             messagebox.showerror("存在受保护项", f"已选中 {len(bad)} 个受保护项，已阻止清理。", parent=self.root)
@@ -2591,6 +3056,7 @@ class App:
         ok_list, fail_list = [], []
         manifest = []
         to_delete = []
+        chosen, _ = prune_covered_items(chosen)
         try:
             # 阶段 1：备份并记录清单（用于左下角备份区精确还原）
             for idx, it in enumerate(chosen, 1):
@@ -2621,10 +3087,12 @@ class App:
                     shutil.rmtree(backup_root, ignore_errors=True)
             # 阶段 2：分批送入回收站（每批 <= 10；失败条目跳过，继续清理后续条目）
             total = max(len(to_delete), 1)
+            done_count = 0
             for bstart in range(0, len(to_delete), BATCH_SIZE):
                 batch = to_delete[bstart:bstart + BATCH_SIZE]
                 for it in batch:
-                    pct = 45 + int((bstart + 1) / total * 55)
+                    done_count += 1
+                    pct = 45 + int(done_count / total * 55)
                     self.q.put(("progress", min(pct, 99), f"清理 {it.name}"))
                     ok, msg = send_to_recycle_bin(it.path)
                     if ok:
@@ -2741,6 +3209,10 @@ class App:
 二、识别原则（白名单）
   只有明确命中缓存/日志/临时/更新包规则的条目才允许清理；其余任何未识别内容
   默认受保护。应用根目录（如 .workbuddy-ai、.workbuddy、User Data 等）本身禁止清理。
+  精确保护名单、数据库与日志后缀拦截始终最高；其后精确白名单（缓存/日志/更新/会话）
+  优先于「名称含 cert/token/key 等凭据特征」的子串保护，避免已核验的证书吊销缓存等
+  网络缓存被误判，未知名称仍受子串保护。时间戳剪贴板图片按文件名正则识别为中影响，
+  不进入默认「安全+日志」预设；清理后无法回溯历史剪贴板图片，不影响程序运行。
 
 三、防误删机制
   1. 扫描阶段完全只读，不修改、不移动、不删除任何文件。
@@ -2751,6 +3223,8 @@ class App:
   5. 每批最多 {BATCH_SIZE} 项，逐批校验；失败条目跳过并继续清理其余条目，
      清理结束后弹窗列出失败条目与原因分析，可右键打开所在文件夹。
   6. 拒绝符号链接/联接点、拒绝盘符根目录、拒绝扫描根目录之外的路径。
+  7. 在线更新默认直连；检查更新失败或下载前会测速并由用户选择是否启用加速代理，
+     下载与替换均经过完整性校验（大小与 SHA-256），校验不通过绝不启动新版本。
 """
         txt.insert("1.0", content)
         txt.configure(state="disabled")
@@ -2760,20 +3234,22 @@ class App:
         self._skipped_tag = ""  # 手动检查忽略此前的跳过记录
         self._check_update(True)
 
-    def _check_update(self, manual=False):
-        """后台只读检查 GitHub 最新 Release，不阻塞界面。"""
+    def _check_update(self, manual=False, use_proxy=False):
+        """后台只读检查更新；直连失败仅手动触发时询问是否使用加速代理重试。"""
         if self._update_busy:
             return
         self._update_busy = True
         if manual:
-            self.status.configure(text="正在检查更新...")
+            self.status.configure(
+                text="正在通过加速代理检查更新..." if use_proxy else "正在检查更新...")
 
         def worker():
             try:
-                info = fetch_latest_release()
+                info = (fetch_latest_release_via_proxy() if use_proxy
+                        else fetch_latest_release())
                 self.q.put(("update_found", info, manual))
             except Exception as exc:
-                self.q.put(("update_error", str(exc), manual))
+                self.q.put(("update_error", str(exc), manual, use_proxy))
             finally:
                 self._update_busy = False
 
@@ -2789,11 +3265,18 @@ class App:
                                 f"当前已是最新版本 v{APP_VERSION}，无需更新。",
                                 parent=self.root)
 
-    def _on_update_error(self, err, manual):
-        if manual:
-            messagebox.showwarning("检查更新失败",
-                                   f"未能连接到更新服务器：{err}\n可稍后重试或直接访问作者主页。",
-                                   parent=self.root)
+    def _on_update_error(self, err, manual, use_proxy=False):
+        if not manual:
+            return  # 后台自动检查失败保持静默
+        if use_proxy:
+            messagebox.showwarning(
+                "检查更新失败",
+                "使用加速代理检查更新仍失败，可稍后重试或跳转下载页面。",
+                parent=self.root)
+            return
+        self.status.configure(text="直连检查更新失败，等待选择重试方式")
+        UpdateCheckRetryDialog(self, self._check_update_manual,
+                               lambda: self._check_update(True, use_proxy=True))
 
     def _poll(self):
         try:
@@ -2814,7 +3297,8 @@ class App:
                 elif tag == "update_found":
                     self._on_update_found(msg[1], msg[2])
                 elif tag == "update_error":
-                    self._on_update_error(msg[1], msg[2])
+                    self._on_update_error(msg[1], msg[2],
+                                          msg[3] if len(msg) > 3 else False)
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -3283,6 +3767,155 @@ class BackupDetailWindow:
         self.app._restore_backup(self.session, self.records)
 
 
+class UpdateCheckRetryDialog:
+    """手动检查更新直连失败时的主题对话框：由用户决定是否用加速代理重试。"""
+
+    def __init__(self, app, on_direct, on_proxy):
+        self.app = app
+        self._on_direct = on_direct
+        self._on_proxy = on_proxy
+        self._done = False
+        C = app.C
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title("检查更新失败")
+        w.geometry("500x230")
+        w.resizable(False, False)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        outer = tk.Frame(w, bg=C["BG"], padx=20, pady=18)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="直连检查更新失败", bg=C["BG"], fg=C["ACCENT"],
+                 anchor="w", font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+        msg = tk.Label(outer,
+                       text="未能连接到更新服务器，是否使用加速代理重试？\n"
+                            "也可重试直连、稍后再试或跳转下载页面。",
+                       bg=C["BG"], fg=C["MUTED"], justify="left", anchor="w",
+                       font=("Microsoft YaHei UI", 10))
+        app._reg(msg, bg="BG", fg="MUTED")
+        msg.pack(anchor="w", pady=(12, 20))
+        bot = tk.Frame(outer, bg=C["BG"])
+        app._reg(bot, bg="BG")
+        bot.pack(fill="x")
+        app._btn(bot, "取消", self.cancel).pack(side="right")
+        app._btn(bot, "重试直连", self.direct).pack(side="right", padx=(0, 8))
+        app._btn(bot, "使用加速代理重试", self.proxy,
+                 bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True).pack(side="right", padx=(0, 8))
+
+    def _close(self, action):
+        if self._done:
+            return
+        self._done = True
+        self.w.destroy()
+        if action is not None:
+            action()
+
+    def direct(self):
+        self._close(self._on_direct)
+
+    def proxy(self):
+        self._close(self._on_proxy)
+
+    def cancel(self):
+        self._close(None)
+
+
+class DownloadMethodDialog:
+    """测速后选择下载方式：展示直连与加速代理实测速度，严格按用户选择下载。"""
+
+    def __init__(self, app, direct_result, proxy_result, on_choice):
+        self.app = app
+        self._on_choice = on_choice
+        self._done = False
+        C = app.C
+        d_ok = bool(direct_result.get("ok"))
+        p_ok = bool(proxy_result.get("ok"))
+        d_speed = float(direct_result.get("speed") or 0.0) / 1024.0
+        p_speed = float(proxy_result.get("speed") or 0.0) / 1024.0
+        recommend_proxy = bool(p_ok and (not d_ok or p_speed > d_speed))
+
+        w = tk.Toplevel(app.root)
+        self.w = w
+        w.title("选择下载方式")
+        w.geometry("520x270")
+        w.resizable(False, False)
+        w.configure(bg=C["BG"])
+        app._reg(w, bg="BG")
+        w.transient(app.root)
+        w.grab_set()
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        outer = tk.Frame(w, bg=C["BG"], padx=20, pady=18)
+        app._reg(outer, bg="BG")
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="测速完成，请选择下载方式", bg=C["BG"], fg=C["ACCENT"],
+                 anchor="w", font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+
+        def line_text(ok, speed, label, recommended):
+            detail = f"{speed:.1f} KB/s" if ok else "不可用"
+            return f"{label}：{detail}" + ("（推荐）" if recommended else "")
+
+        d_line = line_text(d_ok, d_speed, "直连下载", d_ok and not recommend_proxy)
+        p_line = line_text(p_ok, p_speed, "加速代理下载", recommend_proxy)
+        card = tk.Frame(outer, bg=C["SURFACE"], padx=14, pady=12)
+        app._reg(card, bg="SURFACE")
+        card.pack(fill="x", pady=(14, 8))
+        for text, color in ((d_line, "GREEN" if d_ok else "MUTED"),
+                            (p_line, "GREEN" if p_ok else "MUTED")):
+            lb = tk.Label(card, text=text, bg=C["SURFACE"], fg=C[color],
+                          anchor="w", font=("Microsoft YaHei UI", 11, "bold"))
+            app._reg(lb, bg="SURFACE", fg=color)
+            lb.pack(anchor="w", pady=2)
+        hint = tk.Label(outer, text="将严格按你的选择下载，下载与替换均经过完整性校验。",
+                        bg=C["BG"], fg=C["MUTED"], anchor="w",
+                        font=("Microsoft YaHei UI", 9))
+        app._reg(hint, bg="BG", fg="MUTED")
+        hint.pack(anchor="w", pady=(0, 14))
+
+        bot = tk.Frame(outer, bg=C["BG"])
+        app._reg(bot, bg="BG")
+        bot.pack(fill="x")
+        app._btn(bot, "取消", self.cancel).pack(side="right")
+        self.proxy_btn = app._btn(
+            bot, "加速代理下载", self.proxy,
+            bg="ACCENT" if recommend_proxy and p_ok else "SURFACE2",
+            fg="BTN_ACTIVE_FG" if recommend_proxy and p_ok else "FG",
+            bold=recommend_proxy and p_ok)
+        self.proxy_btn.pack(side="right", padx=(0, 8))
+        self.direct_btn = app._btn(
+            bot, "直连下载", self.direct,
+            bg="ACCENT" if d_ok and not recommend_proxy else "SURFACE2",
+            fg="BTN_ACTIVE_FG" if d_ok and not recommend_proxy else "FG",
+            bold=d_ok and not recommend_proxy)
+        self.direct_btn.pack(side="right", padx=(0, 8))
+        if not d_ok:
+            self.direct_btn.configure(state="disabled", cursor="")
+        if not p_ok:
+            self.proxy_btn.configure(state="disabled", cursor="")
+
+    def _close(self, choice):
+        if self._done:
+            return
+        self._done = True
+        self.w.destroy()
+        if choice is not None:
+            self._on_choice(choice)
+
+    def direct(self):
+        self._close(False)
+
+    def proxy(self):
+        self._close(True)
+
+    def cancel(self):
+        self._close(None)
+
+
 class UpdateDialog:
     """发现新版本提示框：显示版本号与更新内容，可自动更新 / 跳转下载 / 跳过。"""
 
@@ -3348,10 +3981,15 @@ class UpdateDialog:
                                font=("Microsoft YaHei UI", 9))
         app._reg(self.status, bg="BG", fg="MUTED")
         self.status.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        note = tk.Label(outer, text="下载与替换均经过完整性校验（大小与 SHA-256）",
+                        bg=C["BG"], fg=C["MUTED"], anchor="w",
+                        font=("Microsoft YaHei UI", 9))
+        app._reg(note, bg="BG", fg="MUTED")
+        note.grid(row=4, column=0, sticky="ew", pady=(4, 0))
 
         bot = tk.Frame(outer, bg=C["BG"])
         app._reg(bot, bg="BG")
-        bot.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        bot.grid(row=5, column=0, sticky="ew", pady=(12, 0))
         self.btn_update = app._btn(bot, "直接更新", self.direct_update,
                                    bg="ACCENT", fg="BTN_ACTIVE_FG", bold=True)
         self.btn_page = app._btn(bot, "跳转下载页面", self.open_page)
@@ -3380,7 +4018,39 @@ class UpdateDialog:
             self.open_page()
             return
         self._set_busy(True)
-        self.status.configure(text="正在下载新版本，请稍候...")
+        self.status.configure(text="正在测速：直连 / 加速代理...")
+
+        def worker():
+            try:
+                direct = probe_download_speed(self.info["asset_url"], False, timeout=7)
+                proxy = probe_download_speed(self.info["asset_url"], True, timeout=7)
+                self.w.after(0, lambda: self._on_speed_done(direct, proxy))
+            except Exception as exc:
+                self.w.after(0, lambda: self._update_failed(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_speed_done(self, direct, proxy):
+        try:
+            if not self.w.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        def on_choice(use_proxy):
+            if use_proxy is None:
+                self._set_busy(False)
+                self.status.configure(text="已取消下载")
+            else:
+                self._start_download(use_proxy)
+
+        DownloadMethodDialog(self.app, direct, proxy, on_choice)
+
+    def _start_download(self, use_proxy):
+        """严格按用户选择下载：选代理只用代理，选直连只直连。"""
+        self._set_busy(True)
+        self.status.configure(
+            text="正在通过加速代理下载新版本..." if use_proxy else "正在直连下载新版本...")
 
         def worker():
             tmp = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")),
@@ -3395,28 +4065,38 @@ class UpdateDialog:
                          f"({format_size(done)} / {format_size(total)})"))
 
             try:
-                download_update(self.info["asset_url"], dest, on_progress)
+                download_selected(
+                    self.info["asset_url"], dest,
+                    self.info.get("size") or 0, self.info.get("sha256") or "",
+                    use_proxy=use_proxy, progress_cb=on_progress, timeout=90)
                 self.w.after(0, lambda: self._finish_update(dest))
             except Exception as exc:
-                self.w.after(0, lambda: self._update_failed(exc))
+                self.w.after(0, lambda: self._update_failed(exc, use_proxy))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _update_failed(self, exc):
+    def _update_failed(self, exc, use_proxy=False):
         self._set_busy(False)
-        self.status.configure(text="下载失败")
-        messagebox.showerror("更新失败",
-                             f"下载新版本失败：{exc}\n可点击「跳转下载页面」手动下载。",
-                             parent=self.w)
+        self.status.configure(text="下载失败，可重新选择下载方式")
+        msg = str(exc)
+        if use_proxy or any(prefix in msg for prefix in GH_PROXY_PREFIXES):
+            msg = GH_PROXY_ERROR
+        messagebox.showerror(
+            "更新失败",
+            f"下载新版本失败：{msg}\n可重新选择下载方式或点击「跳转下载页面」手动下载。",
+            parent=self.w)
 
     def _finish_update(self, dest):
         try:
-            verify_update_file(dest, self.info.get("size") or 0)
-            launch_self_update(dest, sys.executable, os.getpid())
+            expected_size = self.info.get("size") or 0
+            expected_sha256 = self.info.get("sha256") or ""
+            verify_update_file(dest, expected_size, expected_sha256)
+            launch_self_update(dest, sys.executable, os.getpid(),
+                               expected_size, expected_sha256)
         except Exception as exc:
             self._update_failed(exc)
             return
-        self.status.configure(text="下载完成，正在退出并自动替换更新...")
+        self.status.configure(text="校验通过，正在退出并自动替换更新...")
         self.w.destroy()
         self.app.root.destroy()
 
