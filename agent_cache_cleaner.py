@@ -44,7 +44,7 @@ except Exception:
     HAS_PIL = False
 
 APP_TITLE = "智能体清理助手"
-APP_VERSION = "2.8.2"
+APP_VERSION = "2.8.3"
 UPDATE_API = "https://api.github.com/repos/ASlien/agent-cleaner/releases/latest"
 UPDATE_PAGE = "https://github.com/ASlien/agent-cleaner/releases"
 UPDATE_SKIP_FILE = os.path.join(os.path.expanduser("~"), ".agent_cleaner_update.json")
@@ -1496,53 +1496,190 @@ def _ps_quote(value):
     return str(value).replace("'", "''")
 
 
-def launch_self_update(new_exe, target_exe, pid, expected_size=0,
-                       expected_sha256=""):
-    """写出 PowerShell 替换脚本：等待退出 → 重试覆盖 → 校验大小与 SHA-256 → 启动。
+def build_update_dest_path(target_exe, version_tag):
+    """计算新版本文件的另存路径：与旧程序同目录、文件名带 -v{版本} 后缀。
 
-    说明：PyInstaller onefile 程序退出时外层引导进程可能稍晚才释放 exe 文件锁，
-    因此先轮询等待进程退出，再对 Copy-Item 做多次重试，并把过程写入
-    apply_update.log 便于排查；仅当覆盖后的目标文件通过大小与 SHA-256 校验时
-    才启动新版本并删除下载临时文件，校验失败写日志、不启动坏文件。
+    target_exe 支持中文与空格路径；version_tag 允许带前导 v/V（如 v2.8.3 / V2.8.3）。
+    返回值始终是绝对路径，且保证与旧程序路径不同（绝不覆盖旧程序）。
+    参数非法（缺少路径或版本号）时抛出 ValueError。
+    """
+    target_exe = str(target_exe or "").strip()
+    if not target_exe:
+        raise ValueError("缺少当前运行程序路径，无法确定新版本保存位置")
+    ver = re.sub(r"^[vV]+", "", str(version_tag or "").strip()).strip()
+    # 版本号只允许作为文件名片段使用：剔除 Windows 非法文件名字符与换行
+    ver = re.sub(r'[\\/:*?"<>|\r\n\t]+', "-", ver).strip(" .")
+    if not ver:
+        raise ValueError("缺少有效的新版本号，无法生成新版本文件名")
+    abs_target = os.path.abspath(target_exe)
+    directory = os.path.dirname(abs_target)
+    stem = os.path.splitext(os.path.basename(abs_target))[0] or APP_TITLE
+    dest = os.path.join(directory, f"{stem}-v{ver}.exe")
+    if os.path.normcase(dest) == os.path.normcase(abs_target):
+        raise ValueError("新版本保存路径不能与当前运行程序相同")
+    return dest
+
+
+def check_update_dest_writable(dest_dir, need_bytes=0):
+    """检查新版本目标目录是否可写、剩余空间是否足够；不可用时抛出 RuntimeError。
+
+    在启动更新辅助进程之前做前置检查，避免目录无权限或磁盘不足时静默等待重试。
+    """
+    dest_dir = str(dest_dir or "")
+    if not dest_dir:
+        raise RuntimeError("新版本保存目录无效")
+    if not os.path.isdir(dest_dir):
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"无法创建新版本保存目录：{dest_dir}（{exc}）") from exc
+    probe = os.path.join(dest_dir, f".agent_cleaner_write_test_{os.getpid()}.tmp")
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+    except OSError as exc:
+        _remove_quiet(probe)
+        raise RuntimeError(f"新版本保存目录不可写：{dest_dir}（{exc}）") from exc
+    need_bytes = int(need_bytes or 0)
+    if need_bytes > 0:
+        try:
+            free = int(shutil.disk_usage(dest_dir).free)
+        except OSError:
+            free = 0
+        if free and free < need_bytes:
+            raise RuntimeError(
+                f"磁盘剩余空间不足：需要 {format_size(need_bytes)}，"
+                f"剩余 {format_size(free)}")
+
+
+def launch_update_helper(src_exe, target_exe, pid, expected_size=0,
+                         expected_sha256="", version_tag="", open_folder=True,
+                         parent_pid=None, wait_attempts=120, copy_attempts=60,
+                         show_message=True):
+    """启动外部更新辅助进程：把已校验的新版本另存为带版本号的文件，绝不覆盖旧程序。
+
+    辅助脚本（PowerShell，独立进程，主程序随后立即干净退出）的流程：
+      1. 等待旧进程退出（默认 120 × 500ms）；PyInstaller onefile 外层引导进程可能
+         短暂占用 exe，冻结环境会自动把父进程 pid 一并纳入等待；
+      2. 把临时下载文件复制到最终目标路径 dst（与旧程序同目录、文件名带 -v{版本}
+         后缀），Copy-Item 失败最多重试 60 次（每次 500ms）；dst 已存在且大小与
+         SHA-256 与发布信息一致时直接复用，不重复写入；
+      3. 复制完成后校验 dst 的大小与 SHA-256，只有校验通过才删除临时下载文件、
+         用 explorer.exe /select 打开新版本所在文件夹并选中新文件，同时写日志；
+      4. 复制或校验失败：写日志并弹出 Windows 提示框说明原因与日志路径，
+         不启动坏文件、不修改旧程序，并清理掉未通过校验的新文件；
+      5. 脚本结束自删 apply_update.ps1，保留 apply_update.log（位于临时更新目录）。
+
+    参数：
+      src_exe: 已下载并校验通过的临时文件路径。
+      target_exe: 当前运行的旧程序路径（只用于推导目录与文件名，绝不写入）。
+      pid: 旧进程 pid。
+      expected_size / expected_sha256: 发布信息中的大小与 SHA-256。
+      version_tag: 发布 tag（如 v2.8.3），用于生成新版本文件名。
+      open_folder: 成功后是否用 explorer /select 打开新版本所在文件夹（测试可关）。
+      parent_pid: 需要一并等待的父进程 pid；None 时在冻结环境取 os.getppid()。
+      wait_attempts / copy_attempts / show_message: 等待与重试次数、提示框开关
+        （默认 120 / 60 / True，自动化测试可调小或关闭以避免真实弹窗阻塞）。
+    返回：最终目标路径 dst。
     """
     expected_size = int(expected_size or 0)
     expected_sha256 = str(expected_sha256 or "").strip().lower()
     if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("发布信息中的 SHA-256 校验值无效")
-    workdir = os.path.dirname(new_exe)
+    src_abs = os.path.abspath(str(src_exe or ""))
+    if not src_abs or not os.path.isfile(src_abs):
+        raise RuntimeError("待另存的新版本文件不存在，无法启动更新辅助进程")
+    dst = build_update_dest_path(target_exe, version_tag)
+    if os.path.normcase(src_abs) == os.path.normcase(os.path.abspath(dst)):
+        raise ValueError("临时下载文件与最终目标路径不能相同")
+    pid = int(pid or 0)
+    if pid < 0:
+        raise ValueError("无效的进程号")
+    if parent_pid is None:
+        parent_pid = os.getppid() if getattr(sys, "frozen", False) else 0
+    parent_pid = int(parent_pid or 0)
+    if parent_pid == pid:
+        parent_pid = 0
+    wait_attempts = max(1, int(wait_attempts or 120))
+    copy_attempts = max(1, int(copy_attempts or 60))
+    check_update_dest_writable(os.path.dirname(dst), os.path.getsize(src_abs))
+
+    workdir = os.path.dirname(src_abs)
     script = os.path.join(workdir, "apply_update.ps1")
     log = os.path.join(workdir, "apply_update.log")
+    _remove_quiet(log)
     ps = ("$waitPid = %d\r\n"
+          "$parentPid = %d\r\n"
           "$src = '%s'\r\n"
           "$dst = '%s'\r\n"
+          "$oldExe = '%s'\r\n"
           "$log = '%s'\r\n"
           "$expectedSize = %d\r\n"
           "$expectedHash = '%s'\r\n"
+          "$openFolder = %s\r\n"
+          "$showMessage = %s\r\n"
+          "$boxTitle = '智能体清理助手 更新'\r\n"
           "function Write-Log($m) {\r\n"
           "  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}\r\n"
           "}\r\n"
-          "Write-Log ('waiting for pid ' + $waitPid)\r\n"
-          "for ($i=0; $i -lt 120; $i++) {\r\n"
-          "  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\r\n"
+          "function Show-Box($text, $kind) {\r\n"
+          "  try {\r\n"
+          "    Add-Type -AssemblyName System.Windows.Forms\r\n"
+          "    if ($kind -eq 'error') {\r\n"
+          "      [System.Windows.Forms.MessageBox]::Show($text, $boxTitle, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null\r\n"
+          "    } else {\r\n"
+          "      [System.Windows.Forms.MessageBox]::Show($text, $boxTitle, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null\r\n"
+          "    }\r\n"
+          "  } catch {}\r\n"
+          "}\r\n"
+          "Write-Log ('helper started: oldPid=' + $waitPid + ' parentPid=' + $parentPid)\r\n"
+          "Write-Log ('src=' + $src)\r\n"
+          "Write-Log ('dst=' + $dst + ' | old exe must stay untouched: ' + $oldExe)\r\n"
+          "for ($i = 0; $i -lt %d; $i++) {\r\n"
+          "  $alive = $false\r\n"
+          "  if ($waitPid -gt 0) { if (Get-Process -Id $waitPid -ErrorAction SilentlyContinue) { $alive = $true } }\r\n"
+          "  if ($parentPid -gt 0) { if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) { $alive = $true } }\r\n"
+          "  if (-not $alive) { break }\r\n"
           "  Start-Sleep -Milliseconds 500\r\n"
           "}\r\n"
-          "Write-Log 'old process exited, copying'\r\n"
-          "$ok = $false\r\n"
-          "for ($i=0; $i -lt 60; $i++) {\r\n"
+          "Write-Log 'old process exited (or wait timeout reached)'\r\n"
+          "$reused = $false\r\n"
+          "$copied = $false\r\n"
+          "if (Test-Path -LiteralPath $dst) {\r\n"
+          "  $existingOk = $false\r\n"
           "  try {\r\n"
-          "    Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
-          "    $ok = $true\r\n"
-          "    break\r\n"
+          "    $existSize = (Get-Item -LiteralPath $dst).Length\r\n"
+          "    $existSizeOk = (($expectedSize -le 0) -and ($existSize -ge 1048576)) -or (($expectedSize -gt 0) -and ($existSize -eq $expectedSize))\r\n"
+          "    $existHashOk = $true\r\n"
+          "    if ($expectedHash -ne '') {\r\n"
+          "      $existHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()\r\n"
+          "      $existHashOk = ($existHash -eq $expectedHash)\r\n"
+          "    }\r\n"
+          "    $existingOk = ($existSizeOk -and $existHashOk)\r\n"
           "  } catch {\r\n"
-          "    Write-Log ('copy retry ' + $i + ': ' + $_.Exception.Message)\r\n"
-          "    Start-Sleep -Milliseconds 500\r\n"
+          "    Write-Log ('existing file check failed: ' + $_.Exception.Message)\r\n"
+          "  }\r\n"
+          "  if ($existingOk) { $reused = $true; Write-Log 'existing versioned file matches release info, reuse it' }\r\n"
+          "}\r\n"
+          "if (-not $reused) {\r\n"
+          "  for ($i = 0; $i -lt %d; $i++) {\r\n"
+          "    try {\r\n"
+          "      Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+          "      $copied = $true\r\n"
+          "      break\r\n"
+          "    } catch {\r\n"
+          "      Write-Log ('copy retry ' + $i + ': ' + $_.Exception.Message)\r\n"
+          "      Start-Sleep -Milliseconds 500\r\n"
+          "    }\r\n"
           "  }\r\n"
           "}\r\n"
-          "if ($ok) {\r\n"
+          "if ($reused -or $copied) {\r\n"
           "  $actualSize = 0\r\n"
           "  try { $actualSize = (Get-Item -LiteralPath $dst).Length } catch { Write-Log ('stat failed: ' + $_.Exception.Message) }\r\n"
           "  $sizeOk = ($actualSize -ge 1048576) -and (($expectedSize -le 0) -or ($actualSize -eq $expectedSize))\r\n"
           "  $hashOk = $true\r\n"
+          "  $actualHash = ''\r\n"
           "  if ($expectedHash -ne '') {\r\n"
           "    try {\r\n"
           "      $actualHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()\r\n"
@@ -1553,27 +1690,51 @@ def launch_self_update(new_exe, target_exe, pid, expected_size=0,
           "    }\r\n"
           "  }\r\n"
           "  if ($sizeOk -and $hashOk) {\r\n"
-          "    Write-Log ('verified ok, size=' + $actualSize + ', starting new version')\r\n"
-          "    try { Start-Process -FilePath $dst } catch { Write-Log ('start failed: ' + $_.Exception.Message) }\r\n"
-          "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+          "    Write-Log ('verify ok: size=' + $actualSize + ' hashOk=' + $hashOk + ' newFile=' + $dst)\r\n"
+          "    try { Remove-Item -LiteralPath $src -Force -ErrorAction Stop } catch { Write-Log ('temp cleanup failed: ' + $_.Exception.Message) }\r\n"
+          "    if ($openFolder) {\r\n"
+          "      try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,\"' + $dst + '\"') } catch { Write-Log ('open folder failed: ' + $_.Exception.Message) }\r\n"
+          "    }\r\n"
+          "    if ($showMessage) {\r\n"
+          "      Show-Box ('新版本已保存到：' + $dst + \"`r`n旧程序未被替换，可继续使用；确认无误后请手动运行新版本。\" + \"`r`n更新日志：\" + $log) 'info'\r\n"
+          "    }\r\n"
           "  } else {\r\n"
-          "    Write-Log ('verify FAILED, refused to start: size=' + $actualSize + ' expectedSize=' + $expectedSize + ' hashOk=' + $hashOk)\r\n"
+          "    Write-Log ('verify FAILED: size=' + $actualSize + ' expectedSize=' + $expectedSize + ' hashOk=' + $hashOk + ' actualHash=' + $actualHash)\r\n"
+          "    try { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop; Write-Log 'removed unverified new file' } catch { Write-Log ('remove unverified failed: ' + $_.Exception.Message) }\r\n"
+          "    if ($showMessage) {\r\n"
+          "      Show-Box ('新版本文件校验失败，已放弃更新，旧程序未被修改可继续使用。' + \"`r`n原因：文件大小或 SHA-256 与发布信息不一致。\" + \"`r`n详情见日志：\" + $log) 'error'\r\n"
+          "    }\r\n"
           "  }\r\n"
           "} else {\r\n"
-          "  Write-Log 'copy FAILED'\r\n"
+          "  Write-Log ('copy FAILED: cannot write ' + $dst)\r\n"
+          "  if ($showMessage) {\r\n"
+          "    Show-Box ('无法写入新版本文件，已放弃更新，旧程序未被修改可继续使用。' + \"`r`n目标路径：\" + $dst + \"`r`n请检查目录写入权限或磁盘空间，详情见日志：\" + $log) 'error'\r\n"
+          "  }\r\n"
           "}\r\n"
           "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
-          ) % (pid, _ps_quote(new_exe), _ps_quote(target_exe), _ps_quote(log),
-               expected_size, expected_sha256)
-    with open(script, "w", encoding="utf-8-sig") as f:
-        f.write(ps)
+          ) % (pid, parent_pid, _ps_quote(src_abs), _ps_quote(dst),
+               _ps_quote(target_exe), _ps_quote(log), expected_size,
+               _ps_quote(expected_sha256), "$true" if open_folder else "$false",
+               "$true" if show_message else "$false", wait_attempts, copy_attempts)
+    try:
+        with open(script, "w", encoding="utf-8-sig") as f:
+            f.write(ps)
+    except OSError as exc:
+        raise RuntimeError(f"无法写出更新辅助脚本：{exc}") from exc
     ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
                           "WindowsPowerShell", "v1.0", "powershell.exe")
     if not os.path.isfile(ps_exe):
         ps_exe = "powershell.exe"
-    subprocess.Popen(
-        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        subprocess.Popen(
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        _remove_quiet(script)
+        raise RuntimeError(f"无法启动更新辅助进程：{exc}") from exc
+    return dst
 
 
 class Item:
@@ -1840,12 +2001,104 @@ def attach_tree_tooltip(tree, app):
 # --------------------------------------------------------------------------- #
 # GUI
 # --------------------------------------------------------------------------- #
+def _window_frame_decor(ref_win):
+    """测量标准窗口的装饰尺寸：(左边框宽, 上边框高含标题栏, 总宽增量, 总高增量)。
+
+    Tk 的 geometry 坐标对应 Win32 外框，而 winfo_width/rootx 是客户区，二者差值
+    即标题栏与边框。居中与边界 clamp 都必须按外框计算，否则窗口贴屏幕右下角时
+    外框会越界。参考窗口未映射/测量失败时回退 96 DPI 下的保守默认值 (8, 31, 16, 39)。
+    """
+    default = (8, 31, 16, 39)
+    try:
+        user32 = ctypes.WinDLL("user32")
+        user32.GetParent.restype = ctypes.c_void_p
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+        hwnd = ref_win.winfo_id()
+        wrapper = user32.GetParent(hwnd)
+        target = wrapper if wrapper else hwnd
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(target, ctypes.byref(rect)):
+            return default
+        outer_w = int(rect.right - rect.left)
+        outer_h = int(rect.bottom - rect.top)
+        cw = int(ref_win.winfo_width())
+        ch = int(ref_win.winfo_height())
+        if cw <= 1 or ch <= 1 or outer_w <= cw or outer_h <= ch:
+            return default
+        dx = outer_w - cw
+        dy = outer_h - ch
+        left = int(ref_win.winfo_rootx()) - int(rect.left)
+        top = int(ref_win.winfo_rooty()) - int(rect.top)
+        if not (0 <= left <= dx and 0 <= top <= dy):
+            return default
+        return (left, top, dx, dy)
+    except Exception:
+        return default
+
+
+def center_window(win, parent=None, width=None, height=None):
+    """把窗口居中到父窗口（主窗口）中心，父窗口不可用时回退屏幕居中。
+
+    位置与边界均按 Win32 外框（含标题栏与边框）计算：内容（客户区）中心与主窗口
+    客户区中心对齐，外框保证完整落在屏幕内（x/y ≥ 0，x+外框宽 ≤ 屏宽，
+    y+外框高 ≤ 屏高）。只计算坐标后一次性 geometry 定位（不在定位前强制刷新
+    界面），窗口首次显示即处于目标位置，无闪烁。返回外框左上角与客户区尺寸
+    (x, y, w, h)；Tk 出错时返回 None。
+    """
+    try:
+        w = int(width or 0)
+        h = int(height or 0)
+        if w <= 0 or h <= 0:
+            win.update_idletasks()
+            w = int(width or win.winfo_reqwidth())
+            h = int(height or win.winfo_reqheight())
+        w = max(w, 1)
+        h = max(h, 1)
+        sw = max(int(win.winfo_screenwidth()), 1)
+        sh = max(int(win.winfo_screenheight()), 1)
+        cx = sw // 2
+        cy = sh // 2
+        ref = None
+        if parent is not None:
+            try:
+                if parent.winfo_exists() and parent.winfo_viewable():
+                    pw = int(parent.winfo_width())
+                    ph = int(parent.winfo_height())
+                    px = int(parent.winfo_rootx())
+                    py = int(parent.winfo_rooty())
+                    # 最小化的窗口在 Windows 上位于 -32000 附近，视为不可用回退屏幕居中
+                    if pw > 1 and ph > 1 and px > -10000 and py > -10000:
+                        cx = px + pw // 2
+                        cy = py + ph // 2
+                        ref = parent
+            except tk.TclError:
+                pass
+        left, top, dx, dy = _window_frame_decor(ref if ref is not None else win)
+        outer_w = w + dx
+        outer_h = h + dy
+        # 让客户区中心落在 (cx, cy)：外框左上角需扣除左边框与标题栏高度
+        x = cx - w // 2 - left
+        y = cy - h // 2 - top
+        # 按外框尺寸 clamp：外框不超出屏幕、坐标不为负
+        x = max(0, min(x, max(0, sw - outer_w)))
+        y = max(0, min(y, max(0, sh - outer_h)))
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        return (x, y, w, h)
+    except tk.TclError:
+        return None
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.root.title(f"{APP_TITLE} v{APP_VERSION}")
         self.root.geometry("1440x980")
         self.root.minsize(1180, 780)
+        self._closing = False
+        self._after_ids = set()
+        self._poll_id = None
 
         self.mode = "light"
         self.C = THEMES[self.mode]
@@ -1865,9 +2118,52 @@ class App:
 
         self.apply_theme()
         self._build()
+        center_window(self.root, None, 1440, 980)
         self._poll()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(1800, lambda: self._check_update(False))
+        self._after(1800, lambda: self._check_update(False))
+
+    # -------- 关闭与 after 调度（避免销毁后触发 TclError） -------- #
+    def _after(self, delay, func):
+        """登记 after 回调 id；关闭中不再调度，回调触发时自动注销登记。"""
+        if self._closing:
+            return None
+        holder = {}
+
+        def runner():
+            self._after_ids.discard(holder.get("id"))
+            if self._closing:
+                return
+            func()
+
+        try:
+            aid = self.root.after(int(delay), runner)
+        except tk.TclError:
+            return None
+        holder["id"] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def shutdown(self):
+        """干净退出主程序：注销全部 after 回调并销毁 root，退出后不再触发 TclError。"""
+        if self._closing:
+            return
+        self._closing = True
+        for aid in list(self._after_ids):
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._after_ids.clear()
+        self._poll_id = None
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     # -------- 主题与通用组件 -------- #
     def _color(self, key):
@@ -3191,7 +3487,7 @@ class App:
         C = self.C
         w = tk.Toplevel(self.root)
         w.title("扫描规则与安全保护说明")
-        w.geometry("720x460")
+        center_window(w, self.root, 720, 460)
         w.configure(bg=C["SURFACE"])
         txt = tk.Text(w, bg=C["SURFACE"], fg=C["FG"], relief="flat", wrap="word",
                       font=("Microsoft YaHei UI", 10), padx=16, pady=14)
@@ -3223,8 +3519,10 @@ class App:
   5. 每批最多 {BATCH_SIZE} 项，逐批校验；失败条目跳过并继续清理其余条目，
      清理结束后弹窗列出失败条目与原因分析，可右键打开所在文件夹。
   6. 拒绝符号链接/联接点、拒绝盘符根目录、拒绝扫描根目录之外的路径。
-  7. 在线更新默认直连；检查更新失败或下载前会测速并由用户选择是否启用加速代理，
-     下载与替换均经过完整性校验（大小与 SHA-256），校验不通过绝不启动新版本。
+  7. 在线更新默认直连；检查更新失败或下载前会测速并由用户选择是否启用加速代理。
+     下载后校验大小与 SHA-256，校验通过则退出主程序，新版本另存为同目录下带版本号
+     的文件（如「智能体清理助手-v2.8.3.exe」），不替换旧程序；随后打开所在文件夹
+     选中新文件，由用户自行运行新版本。校验或另存失败只提示原因，绝不动旧程序。
 """
         txt.insert("1.0", content)
         txt.configure(state="disabled")
@@ -3279,6 +3577,9 @@ class App:
                                lambda: self._check_update(True, use_proxy=True))
 
     def _poll(self):
+        self._poll_id = None
+        if self._closing:
+            return
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -3301,13 +3602,18 @@ class App:
                                           msg[3] if len(msg) > 3 else False)
         except queue.Empty:
             pass
-        self.root.after(80, self._poll)
+        except tk.TclError:
+            return  # 窗口已销毁：静默停止轮询
+        if not self._closing:
+            self._poll_id = self._after(80, self._poll)
 
     def _on_close(self):
+        if self._closing:
+            return
         if self.scanning or self.cleaning:
             if not messagebox.askokcancel("请等待", "扫描或清理正在进行中，确定退出吗？", parent=self.root):
                 return
-        self.root.destroy()
+        self.shutdown()
 
 
 class CleanConfirmDialog:
@@ -3322,7 +3628,7 @@ class CleanConfirmDialog:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title(f"清理前确认（第 {step} 步 / 共 2 步）")
-        w.geometry("1040x660")
+        center_window(w, app.root, 1040, 660)
         w.minsize(780, 500)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -3472,7 +3778,7 @@ class DetailWindow:
 
         self.w = tk.Toplevel(app.root)
         self.w.title(title)
-        self.w.geometry("1080x620")
+        center_window(self.w, app.root, 1080, 620)
         self.w.minsize(840, 480)
         self.w.configure(bg=C["BG"])
         app._reg(self.w, bg="BG")
@@ -3651,7 +3957,7 @@ class BackupDetailWindow:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title(f"备份内容 — {os.path.basename(session_dir)}")
-        w.geometry("1040x580")
+        center_window(w, app.root, 1040, 580)
         w.minsize(800, 460)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -3779,7 +4085,7 @@ class UpdateCheckRetryDialog:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title("检查更新失败")
-        w.geometry("500x230")
+        center_window(w, app.root, 500, 230)
         w.resizable(False, False)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -3842,7 +4148,7 @@ class DownloadMethodDialog:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title("选择下载方式")
-        w.geometry("520x270")
+        center_window(w, app.root, 520, 270)
         w.resizable(False, False)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -3871,9 +4177,9 @@ class DownloadMethodDialog:
                           anchor="w", font=("Microsoft YaHei UI", 11, "bold"))
             app._reg(lb, bg="SURFACE", fg=color)
             lb.pack(anchor="w", pady=2)
-        hint = tk.Label(outer, text="将严格按你的选择下载，下载与替换均经过完整性校验。",
-                        bg=C["BG"], fg=C["MUTED"], anchor="w",
-                        font=("Microsoft YaHei UI", 9))
+        hint = tk.Label(outer, text="将严格按你的选择下载；校验通过后另存为带版本号的新文件，不替换旧程序。",
+                        bg=C["BG"], fg=C["MUTED"], anchor="w", justify="left",
+                        wraplength=470, font=("Microsoft YaHei UI", 9))
         app._reg(hint, bg="BG", fg="MUTED")
         hint.pack(anchor="w", pady=(0, 14))
 
@@ -3923,12 +4229,13 @@ class UpdateDialog:
         self.app = app
         self.info = info
         self.busy = False
+        self._closed = False
         C = app.C
 
         w = tk.Toplevel(app.root)
         self.w = w
         w.title("发现新版本")
-        w.geometry("700x540")
+        center_window(w, app.root, 700, 540)
         w.minsize(560, 420)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -3981,9 +4288,12 @@ class UpdateDialog:
                                font=("Microsoft YaHei UI", 9))
         app._reg(self.status, bg="BG", fg="MUTED")
         self.status.grid(row=3, column=0, sticky="ew", pady=(8, 0))
-        note = tk.Label(outer, text="下载与替换均经过完整性校验（大小与 SHA-256）",
-                        bg=C["BG"], fg=C["MUTED"], anchor="w",
-                        font=("Microsoft YaHei UI", 9))
+        note = tk.Label(
+            outer,
+            text="下载与校验（大小与 SHA-256）通过后将退出主程序，新版本另存为带版本号的文件，"
+                 "不替换旧程序，并打开所在文件夹选中新文件。",
+            bg=C["BG"], fg=C["MUTED"], anchor="w", justify="left", wraplength=650,
+            font=("Microsoft YaHei UI", 9))
         app._reg(note, bg="BG", fg="MUTED")
         note.grid(row=4, column=0, sticky="ew", pady=(4, 0))
 
@@ -4002,10 +4312,50 @@ class UpdateDialog:
         self.busy = busy
         state = "disabled" if busy else "normal"
         for b in (self.btn_update, self.btn_page, self.btn_skip):
-            b.configure(state=state)
+            try:
+                b.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _alive(self):
+        """对话框是否仍存在；已销毁时返回 False，避免对已销毁控件操作。"""
+        if getattr(self, "_closed", False):
+            return False
+        try:
+            return bool(self.w.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _ui(self, func):
+        """从工作线程安全调度 UI 回调：窗口已销毁或主循环已结束时静默忽略。"""
+        def runner():
+            if not self._alive():
+                return
+            try:
+                func()
+            except tk.TclError:
+                pass
+        try:
+            self.w.after(0, runner)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _close(self):
+        """幂等、安全地销毁对话框（释放 grab，忽略已销毁导致的 TclError）。"""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.w.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.w.destroy()
+        except tk.TclError:
+            pass
 
     def direct_update(self):
-        if self.busy:
+        if self.busy or not self._alive():
             return
         if not self.info.get("asset_url"):
             self.open_page()
@@ -4024,20 +4374,19 @@ class UpdateDialog:
             try:
                 direct = probe_download_speed(self.info["asset_url"], False, timeout=7)
                 proxy = probe_download_speed(self.info["asset_url"], True, timeout=7)
-                self.w.after(0, lambda: self._on_speed_done(direct, proxy))
+                self._ui(lambda: self._on_speed_done(direct, proxy))
             except Exception as exc:
-                self.w.after(0, lambda: self._update_failed(exc))
+                self._ui(lambda: self._update_failed(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_speed_done(self, direct, proxy):
-        try:
-            if not self.w.winfo_exists():
-                return
-        except tk.TclError:
+        if not self._alive():
             return
 
         def on_choice(use_proxy):
+            if not self._alive():
+                return
             if use_proxy is None:
                 self._set_busy(False)
                 self.status.configure(text="已取消下载")
@@ -4060,7 +4409,7 @@ class UpdateDialog:
 
             def on_progress(done, total):
                 pct = int(done / total * 100)
-                self.w.after(0, lambda: self.status.configure(
+                self._ui(lambda: self.status.configure(
                     text=f"正在下载新版本 {self.info['tag']}：{pct}%  "
                          f"({format_size(done)} / {format_size(total)})"))
 
@@ -4069,13 +4418,15 @@ class UpdateDialog:
                     self.info["asset_url"], dest,
                     self.info.get("size") or 0, self.info.get("sha256") or "",
                     use_proxy=use_proxy, progress_cb=on_progress, timeout=90)
-                self.w.after(0, lambda: self._finish_update(dest))
+                self._ui(lambda: self._finish_update(dest))
             except Exception as exc:
-                self.w.after(0, lambda: self._update_failed(exc, use_proxy))
+                self._ui(lambda: self._update_failed(exc, use_proxy))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _update_failed(self, exc, use_proxy=False):
+        if not self._alive():
+            return
         self._set_busy(False)
         self.status.configure(text="下载失败，可重新选择下载方式")
         msg = str(exc)
@@ -4087,27 +4438,41 @@ class UpdateDialog:
             parent=self.w)
 
     def _finish_update(self, dest):
+        """校验已下载的新版本后启动外部更新辅助进程，并干净退出主程序（不替换旧程序）。"""
+        if not self._alive():
+            return
         try:
             expected_size = self.info.get("size") or 0
             expected_sha256 = self.info.get("sha256") or ""
             verify_update_file(dest, expected_size, expected_sha256)
-            launch_self_update(dest, sys.executable, os.getpid(),
-                               expected_size, expected_sha256)
+            if not getattr(sys, "frozen", False):
+                raise RuntimeError("当前以源码方式运行，自动更新仅适用于 exe 版本")
+            new_path = launch_update_helper(
+                dest, sys.executable, os.getpid(),
+                expected_size, expected_sha256,
+                version_tag=self.info.get("tag", ""), open_folder=True)
         except Exception as exc:
+            # 辅助进程启动失败等异常：明确提示并保留主程序，不退出
             self._update_failed(exc)
             return
-        self.status.configure(text="校验通过，正在退出并自动替换更新...")
-        self.w.destroy()
-        self.app.root.destroy()
+        try:
+            self.status.configure(
+                text=f"校验通过，新版本将另存为 {os.path.basename(new_path)}，正在退出主程序...")
+            self.w.update_idletasks()
+        except tk.TclError:
+            pass
+        self._close()
+        self.app.shutdown()
 
     def open_page(self):
-        webbrowser.open(self.info["url"])
-        self.w.destroy()
+        url = self.info.get("url", "")
+        self._close()
+        webbrowser.open(url)
 
     def skip(self):
         save_skipped_tag(self.info.get("tag", ""))
         self.app._skipped_tag = self.info.get("tag", "")
-        self.w.destroy()
+        self._close()
 
 
 class CleanFailDialog:
@@ -4122,7 +4487,7 @@ class CleanFailDialog:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title("清理失败条目")
-        w.geometry("1120x620")
+        center_window(w, app.root, 1120, 620)
         w.minsize(820, 460)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
@@ -4272,7 +4637,7 @@ class CleanHistoryWindow:
         w = tk.Toplevel(app.root)
         self.w = w
         w.title("清理记录和大小")
-        w.geometry("1060x660")
+        center_window(w, app.root, 1060, 660)
         w.minsize(780, 500)
         w.configure(bg=C["BG"])
         app._reg(w, bg="BG")
